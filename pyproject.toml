@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "airfiber-screener"
+version = "0.1.0"
+description = "Mac AirFiber AI call screening proof of concept"
+requires-python = ">=3.12,<3.13"
+dependencies = ["google-genai>=3.2,<4", "websockets>=15,<17", "httpx>=0.28,<1", "python-dotenv>=1,<2", "numpy>=2,<3"]
+
+[project.optional-dependencies]
+mic = ["sounddevice>=0.5,<1"]
+dev = ["pytest>=8,<10"]
+
+[project.scripts]
+screener = "screener.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["screener*"]
+
+[tool.setuptools.package-data]
+screener = ["prompts/*.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
