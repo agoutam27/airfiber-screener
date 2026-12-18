@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -248,8 +249,31 @@ static void extract_angle_uri(const char *hdr_val, char *out, size_t cap) {
     }
 }
 
+/* Log a SIP message header block line by line (-v only). Credentials in
+ * Authorization / Proxy-Authorization headers are redacted. */
+static void sip_trace(const char *dir, const char *msg, size_t len) {
+    if (!log_would_log(LOG_DEBUG)) return;
+    const char *end = msg + len;
+    const char *p = msg;
+    while (p < end) {
+        const char *eol = memchr(p, '\n', (size_t)(end - p));
+        size_t n = eol ? (size_t)(eol - p) : (size_t)(end - p);
+        const char *next = eol ? eol + 1 : end;
+        while (n > 0 && p[n - 1] == '\r') n--;
+        if (n == 0) break; /* end of headers */
+        if ((n >= 14 && strncasecmp(p, "Authorization:", 14) == 0) ||
+            (n >= 20 && strncasecmp(p, "Proxy-Authorization:", 20) == 0)) {
+            log_msg(LOG_DEBUG, "SIP %s %.*s <redacted>", dir, (int)(strchr(p, ':') - p + 1), p);
+        } else {
+            log_msg(LOG_DEBUG, "SIP %s %.*s", dir, (int)n, p);
+        }
+        p = next;
+    }
+}
+
 static bool sip_send_msg(sip_ctx_t *ctx, const char *msg, size_t len) {
     if (!ctx->tls) return false;
+    sip_trace("TX", msg, len);
     return tls_write_all(ctx->tls, msg, len, 2000);
 }
 
@@ -621,6 +645,7 @@ static int parse_register_expires(const char *hdrs) {
 }
 
 static sip_event_type_t handle_sip_message(sip_ctx_t *ctx, const char *hdrs, const char *body) {
+    sip_trace("RX", hdrs, strlen(hdrs));
     const char *eol = strstr(hdrs, "\r\n");
     size_t flen = eol ? (size_t)(eol - hdrs) : strlen(hdrs);
     char first[256];
@@ -895,7 +920,7 @@ bool sip_start(sip_ctx_t *ctx) {
     ctx->registered = false;
     ctx->rx.len = 0;
 
-    ctx->tls = tls_connect(ctx->proxy_host, ctx->proxy_port, ctx->cfg->sip_verify_server, 10000, -1);
+    ctx->tls = tls_connect_ipv4(ctx->proxy_host, ctx->proxy_port, ctx->cfg->sip_verify_server, 10000, -1);
     if (!ctx->tls) return false;
     if (!tls_local_addr(ctx->tls, ctx->local_ip, sizeof(ctx->local_ip), &ctx->local_port)) {
         str_lcpy(ctx->local_ip, "127.0.0.1", sizeof(ctx->local_ip));

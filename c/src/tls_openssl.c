@@ -82,7 +82,8 @@ static int wait_fd_cancel(int fd, short events, int timeout_ms, int cancel_fd) {
     }
 }
 
-tls_conn_t *tls_connect(const char *host, int port, bool verify_peer, int timeout_ms, int cancel_fd) {
+static tls_conn_t *tls_connect_family(const char *host, int port, bool verify_peer, int timeout_ms,
+                                     int cancel_fd, int family) {
     if (!host || port <= 0) return NULL;
     if (!g_ctx_verify && !tls_global_init()) return NULL;
 
@@ -90,7 +91,7 @@ tls_conn_t *tls_connect(const char *host, int port, bool verify_peer, int timeou
     snprintf(port_str, sizeof(port_str), "%d", port);
 
     struct addrinfo hints = {0}, *res = NULL;
-    hints.ai_family = AF_UNSPEC;
+    hints.ai_family = family;
     hints.ai_socktype = SOCK_STREAM;
     if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) {
         log_msg(LOG_ERROR, "DNS lookup failed for %s:%d", host, port);
@@ -245,4 +246,12 @@ void tls_close(tls_conn_t *c) {
     }
     if (c->fd >= 0) close(c->fd);
     free(c);
+}
+
+tls_conn_t *tls_connect(const char *host, int port, bool verify_peer, int timeout_ms, int cancel_fd) {
+    return tls_connect_family(host, port, verify_peer, timeout_ms, cancel_fd, AF_UNSPEC);
+}
+
+tls_conn_t *tls_connect_ipv4(const char *host, int port, bool verify_peer, int timeout_ms, int cancel_fd) {
+    return tls_connect_family(host, port, verify_peer, timeout_ms, cancel_fd, AF_INET);
 }

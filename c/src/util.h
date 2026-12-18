@@ -13,6 +13,7 @@ typedef enum {
 } log_level_t;
 
 void log_set_level(log_level_t level);
+bool log_would_log(log_level_t level); /* lets callers skip building expensive debug output */
 void log_enable_ring(bool enable);
 void log_msg(log_level_t level, const char *fmt, ...);
 size_t log_dump_ring(char *out, size_t cap);

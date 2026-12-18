@@ -23,6 +23,10 @@ void log_set_level(log_level_t level) {
     g_log_level = level;
 }
 
+bool log_would_log(log_level_t level) {
+    return level <= g_log_level;
+}
+
 void log_enable_ring(bool enable) {
     pthread_mutex_lock(&g_log_mu);
     if (enable && !g_log_ring) {
