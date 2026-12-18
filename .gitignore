@@ -17,5 +17,6 @@ vendor/
 local-pjsua.cfg
 tasks/
 *.wav
+!greeting-*.wav
 *.ogg
 *.log
