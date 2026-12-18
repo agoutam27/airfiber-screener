@@ -244,6 +244,14 @@ int ws_poll_recv(ws_conn_t *ws, uint8_t *opcode_out, char **out_msg, size_t *out
     *out_msg = NULL;
     *out_len = 0;
 
+    /* Release a burst-grown buffer once drained. Safe here: no frame
+     * pointers into ws->rx exist between calls. */
+    if (ws->rx_head == ws->rx_len && ws->rx_cap > WS_INIT_RX * 4) {
+        uint8_t *shrunk = realloc(ws->rx, WS_INIT_RX);
+        if (shrunk) { ws->rx = shrunk; ws->rx_cap = WS_INIT_RX; }
+        ws->rx_head = ws->rx_len = 0;
+    }
+
     /* Drain available TLS data without blocking */
     for (int iter = 0; iter < 16; iter++) {
         if (!ensure_rx_space(ws, 8192)) return -1;
@@ -291,14 +299,10 @@ int ws_poll_recv(ws_conn_t *ws, uint8_t *opcode_out, char **out_msg, size_t *out
         }
 
         size_t frame_total = pos + (size_t)plen;
+        /* payload/p point into ws->rx: never realloc it while they are live.
+         * Oversized-buffer shrinking happens at the top of the next call. */
         ws->rx_head += frame_total;
-        if (ws->rx_head == ws->rx_len) {
-            ws->rx_head = ws->rx_len = 0;
-            if (ws->rx_cap > WS_INIT_RX * 4) {
-                uint8_t *shrunk = realloc(ws->rx, WS_INIT_RX);
-                if (shrunk) { ws->rx = shrunk; ws->rx_cap = WS_INIT_RX; }
-            }
-        }
+        if (ws->rx_head == ws->rx_len) ws->rx_head = ws->rx_len = 0;
 
         if (op == WS_OP_PING) {
             ws_send_frame_timeout(ws, WS_OP_PONG, payload, (size_t)plen, 1000);

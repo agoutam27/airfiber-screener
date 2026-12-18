@@ -6,3 +6,5 @@ test_all
 screener.conf
 *.wav
 *.log
+test_ws_rx
+test_tg_poll

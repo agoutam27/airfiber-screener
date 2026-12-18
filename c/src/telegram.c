@@ -213,11 +213,100 @@ static void wait_backoff(tg_bot_t *bot, int ms) {
     pthread_mutex_unlock(&bot->mu);
 }
 
+/*
+ * getUpdates is requested with limit=1 and a callback_query echoes the whole
+ * original message (up to 4096 chars, each possibly escaped to 6 bytes), so
+ * one update stays well under this cap.
+ */
+#define TG_POLL_RESP_CAP (48 * 1024)
+
+/*
+ * Pull the first "update_id" out of a getUpdates body, which may be truncated
+ * or otherwise unparseable. The key is the first member of each update object,
+ * so it precedes any user text; user text cannot match because its quotes are
+ * escaped.
+ */
+static bool scan_update_id(const char *resp, long long *id_out) {
+    static const char key[] = "\"update_id\"";
+    const char *k = strstr(resp, key);
+    if (!k) return false;
+    k += sizeof(key) - 1;
+    while (*k == ' ' || *k == ':') k++;
+    char *end = NULL;
+    errno = 0;
+    long long v = strtoll(k, &end, 10);
+    if (end == k || errno != 0 || v < 0) return false;
+    *id_out = v;
+    return true;
+}
+
+/*
+ * Handle one getUpdates response body, advancing *offset past every update seen.
+ * Returns false if the body could not be parsed. In that case *offset is still
+ * moved past the offending update when its id is recoverable, so the poll loop
+ * never re-fetches the same poisoned update forever.
+ */
+static bool process_updates(tg_bot_t *bot, const char *resp, long long *offset) {
+    jval_t *doc = json_parse(resp, strlen(resp));
+    if (!doc) {
+        long long uid;
+        if (scan_update_id(resp, &uid) && uid + 1 > *offset) {
+            log_msg(LOG_WARN, "Telegram getUpdates: skipping unparseable update %lld", uid);
+            *offset = uid + 1;
+        }
+        return false;
+    }
+    const jval_t *arr = json_get(doc, "result");
+    if (arr && arr->type == JSON_ARRAY) {
+        for (size_t i = 0; i < arr->u.arr.count; i++) {
+            const jval_t *upd = json_at(arr, i);
+            long long uid = json_get_int64(upd, "update_id", 0);
+            if (uid + 1 > *offset) *offset = uid + 1;
+
+            const jval_t *cq = json_get(upd, "callback_query");
+            if (!cq) continue;
+            const jval_t *from = json_get(cq, "from");
+            const jval_t *msg = json_get(cq, "message");
+            const jval_t *chat = json_get(msg, "chat");
+            long long from_id = json_get_int64(from, "id", 0);
+            long long msg_chat_id = json_get_int64(chat, "id", 0);
+            long long mid = json_get_int64(msg, "message_id", 0);
+            const char *data = json_get_str(cq, "data");
+            const char *qid = json_get_str(cq, "id");
+
+            if (from_id != bot->chat_id || msg_chat_id != bot->chat_id || !data) continue;
+            if (strncmp(data, "hangup:", 7) != 0) continue;
+
+            const char *cid = data + 7;
+            bool matched = false;
+            pthread_mutex_lock(&bot->mu);
+            if (strcmp(bot->active_call_id, cid) == 0 && bot->active_msg_id == mid) {
+                str_lcpy(bot->hangup_call_id, cid, sizeof(bot->hangup_call_id));
+                matched = true;
+            }
+            pthread_mutex_unlock(&bot->mu);
+
+            if (qid) {
+                strbuf_t ans;
+                strbuf_init(&ans, 128);
+                strbuf_append_lit(&ans, "{\"callback_query_id\":");
+                jbuf_append_str(&ans, qid);
+                strbuf_appendf(&ans, ",\"text\":\"%s\"}", matched ? "Call ended" : "Call already ended");
+                char dummy[256];
+                tg_api(bot, "answerCallbackQuery", ans.data, dummy, sizeof(dummy), 10000, -1);
+                strbuf_free(&ans);
+            }
+        }
+    }
+    json_free(doc);
+    return true;
+}
+
 static void *poll_worker(void *arg) {
     tg_bot_t *bot = (tg_bot_t *)arg;
     long long offset = 0;
     int backoff_ms = 1000;
-    char *resp = malloc(8192);
+    char *resp = malloc(TG_POLL_RESP_CAP);
     if (!resp) return NULL;
 
     while (1) {
@@ -228,9 +317,9 @@ static void *poll_worker(void *arg) {
 
         char req[160];
         snprintf(req, sizeof(req),
-                 "{\"offset\":%lld,\"timeout\":45,\"allowed_updates\":[\"callback_query\"]}",
+                 "{\"offset\":%lld,\"limit\":1,\"timeout\":45,\"allowed_updates\":[\"callback_query\"]}",
                  offset);
-        if (!tg_api(bot, "getUpdates", req, resp, 8192, 55000, bot->stop_pipe[0])) {
+        if (!tg_api(bot, "getUpdates", req, resp, TG_POLL_RESP_CAP, 55000, bot->stop_pipe[0])) {
             pthread_mutex_lock(&bot->mu);
             bool stopping = bot->stopping;
             pthread_mutex_unlock(&bot->mu);
@@ -241,51 +330,7 @@ static void *poll_worker(void *arg) {
         }
         backoff_ms = 1000;
 
-        jval_t *doc = json_parse(resp, strlen(resp));
-        if (!doc) continue;
-        const jval_t *arr = json_get(doc, "result");
-        if (arr && arr->type == JSON_ARRAY) {
-            for (size_t i = 0; i < arr->u.arr.count; i++) {
-                const jval_t *upd = json_at(arr, i);
-                long long uid = json_get_int64(upd, "update_id", 0);
-                if (uid + 1 > offset) offset = uid + 1;
-
-                const jval_t *cq = json_get(upd, "callback_query");
-                if (!cq) continue;
-                const jval_t *from = json_get(cq, "from");
-                const jval_t *msg = json_get(cq, "message");
-                const jval_t *chat = json_get(msg, "chat");
-                long long from_id = json_get_int64(from, "id", 0);
-                long long msg_chat_id = json_get_int64(chat, "id", 0);
-                long long mid = json_get_int64(msg, "message_id", 0);
-                const char *data = json_get_str(cq, "data");
-                const char *qid = json_get_str(cq, "id");
-
-                if (from_id != bot->chat_id || msg_chat_id != bot->chat_id || !data) continue;
-                if (strncmp(data, "hangup:", 7) != 0) continue;
-
-                const char *cid = data + 7;
-                bool matched = false;
-                pthread_mutex_lock(&bot->mu);
-                if (strcmp(bot->active_call_id, cid) == 0 && bot->active_msg_id == mid) {
-                    str_lcpy(bot->hangup_call_id, cid, sizeof(bot->hangup_call_id));
-                    matched = true;
-                }
-                pthread_mutex_unlock(&bot->mu);
-
-                if (qid) {
-                    strbuf_t ans;
-                    strbuf_init(&ans, 128);
-                    strbuf_append_lit(&ans, "{\"callback_query_id\":");
-                    jbuf_append_str(&ans, qid);
-                    strbuf_appendf(&ans, ",\"text\":\"%s\"}", matched ? "Call ended" : "Call already ended");
-                    char dummy[256];
-                    tg_api(bot, "answerCallbackQuery", ans.data, dummy, sizeof(dummy), 10000, -1);
-                    strbuf_free(&ans);
-                }
-            }
-        }
-        json_free(doc);
+        if (!process_updates(bot, resp, &offset)) wait_backoff(bot, 1000);
     }
     free(resp);
     return NULL;
