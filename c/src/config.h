@@ -1,0 +1,59 @@
+#ifndef SCREENER_CONFIG_H
+#define SCREENER_CONFIG_H
+
+#include <stdbool.h>
+#include <stddef.h>
+
+typedef enum {
+    MODE_DOCTOR = 0,
+    MODE_ECHO,
+    MODE_RUN,
+} run_mode_t;
+
+typedef struct {
+    char provider[16];          /* "gemini" or "openai" */
+    char owner_name[64];
+    char owner_name_hi[64];
+
+    char gemini_api_key[256];
+    char gemini_model[64];
+    char gemini_voice[64];
+
+    char openai_api_key[256];
+    char openai_model[64];
+    char openai_voice[64];
+
+    char telegram_token[128];
+    long long telegram_chat_id;
+
+    char sip_identity[128];
+    char sip_registrar[128];
+    char sip_proxy[128];
+    char sip_username[128];
+    char sip_password[128];
+    char sip_realm[128];
+    char sip_instance_id[128];
+    char sip_user_agent[64];
+    bool sip_verify_server;
+    char sip_codec[16];         /* "auto", "amr", "pcmu", "pcma" */
+    int sip_answer_delay_ms;
+
+    char greeting[256];
+    int greeting_delay_ms;
+    char prompt_file[256];
+    int max_call_seconds;
+
+    char drive_webhook_url[512];
+    bool drive_upload_audio;
+    bool drive_upload_logs;
+
+    char *prompt;               /* heap-allocated rendered prompt */
+} screener_config_t;
+
+void config_init_defaults(screener_config_t *cfg);
+bool config_load(screener_config_t *cfg, const char *path);
+bool config_render_prompt(screener_config_t *cfg, const char *template_text);
+bool config_validate(const screener_config_t *cfg, run_mode_t mode, char *err, size_t err_cap);
+void config_free(screener_config_t *cfg);
+
+#endif

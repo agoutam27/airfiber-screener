@@ -114,5 +114,6 @@ Key `.env` options:
 
 ## More docs
 
+- **Memory-constrained / OpenWrt devices:** see [c/](c/) and [c/README.md](c/README.md) for a thin standalone native C implementation.
 - [SIP build & stock `pjsua` details](docs/sip.md)
 - [Hardware verification checklist & test scripts](docs/gates.md)

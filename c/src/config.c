@@ -1,0 +1,234 @@
+#include "config.h"
+#include "util.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static bool parse_bool_str(const char *v, bool *out) {
+    if (str_casecmp(v, "true") == 0 || strcmp(v, "1") == 0) { *out = true; return true; }
+    if (str_casecmp(v, "false") == 0 || strcmp(v, "0") == 0) { *out = false; return true; }
+    return false;
+}
+
+static void apply_kv(screener_config_t *cfg, const char *k, const char *v) {
+    if (!k || !v) return;
+    if (strcmp(k, "PROVIDER") == 0)               str_lcpy(cfg->provider, v, sizeof(cfg->provider));
+    else if (strcmp(k, "OWNER_NAME") == 0 && *v)  str_lcpy(cfg->owner_name, v, sizeof(cfg->owner_name));
+    else if (strcmp(k, "OWNER_NAME_HI") == 0)     str_lcpy(cfg->owner_name_hi, v, sizeof(cfg->owner_name_hi));
+    else if (strcmp(k, "GEMINI_API_KEY") == 0)    str_lcpy(cfg->gemini_api_key, v, sizeof(cfg->gemini_api_key));
+    else if (strcmp(k, "GEMINI_MODEL") == 0 && *v)str_lcpy(cfg->gemini_model, v, sizeof(cfg->gemini_model));
+    else if (strcmp(k, "GEMINI_VOICE") == 0 && *v)str_lcpy(cfg->gemini_voice, v, sizeof(cfg->gemini_voice));
+    else if (strcmp(k, "OPENAI_API_KEY") == 0)    str_lcpy(cfg->openai_api_key, v, sizeof(cfg->openai_api_key));
+    else if (strcmp(k, "OPENAI_MODEL") == 0 && *v)str_lcpy(cfg->openai_model, v, sizeof(cfg->openai_model));
+    else if (strcmp(k, "OPENAI_VOICE") == 0 && *v)str_lcpy(cfg->openai_voice, v, sizeof(cfg->openai_voice));
+    else if (strcmp(k, "TELEGRAM_TOKEN") == 0)    str_lcpy(cfg->telegram_token, v, sizeof(cfg->telegram_token));
+    else if (strcmp(k, "TELEGRAM_CHAT_ID") == 0 && *v) cfg->telegram_chat_id = strtoll(v, NULL, 10);
+    else if (strcmp(k, "SIP_IDENTITY") == 0)      str_lcpy(cfg->sip_identity, v, sizeof(cfg->sip_identity));
+    else if (strcmp(k, "SIP_REGISTRAR") == 0)     str_lcpy(cfg->sip_registrar, v, sizeof(cfg->sip_registrar));
+    else if (strcmp(k, "SIP_PROXY") == 0)         str_lcpy(cfg->sip_proxy, v, sizeof(cfg->sip_proxy));
+    else if (strcmp(k, "SIP_USERNAME") == 0)      str_lcpy(cfg->sip_username, v, sizeof(cfg->sip_username));
+    else if (strcmp(k, "SIP_PASSWORD") == 0)      str_lcpy(cfg->sip_password, v, sizeof(cfg->sip_password));
+    else if (strcmp(k, "SIP_REALM") == 0 && *v)   str_lcpy(cfg->sip_realm, v, sizeof(cfg->sip_realm));
+    else if (strcmp(k, "SIP_INSTANCE_ID") == 0)   str_lcpy(cfg->sip_instance_id, v, sizeof(cfg->sip_instance_id));
+    else if (strcmp(k, "SIP_USER_AGENT") == 0 && *v) str_lcpy(cfg->sip_user_agent, v, sizeof(cfg->sip_user_agent));
+    else if (strcmp(k, "SIP_VERIFY_SERVER") == 0) { bool b; if (parse_bool_str(v, &b)) cfg->sip_verify_server = b; }
+    else if (strcmp(k, "SIP_CODEC") == 0 && *v)   str_lcpy(cfg->sip_codec, v, sizeof(cfg->sip_codec));
+    else if (strcmp(k, "SIP_ANSWER_DELAY") == 0 && *v) cfg->sip_answer_delay_ms = (int)(strtod(v, NULL) * 1000.0);
+    else if (strcmp(k, "GREETING") == 0)          str_lcpy(cfg->greeting, v, sizeof(cfg->greeting));
+    else if (strcmp(k, "GREETING_DELAY") == 0 && *v) cfg->greeting_delay_ms = (int)(strtod(v, NULL) * 1000.0);
+    else if (strcmp(k, "PROMPT_FILE") == 0 && *v) str_lcpy(cfg->prompt_file, v, sizeof(cfg->prompt_file));
+    else if (strcmp(k, "MAX_CALL_SECONDS") == 0 && *v) cfg->max_call_seconds = atoi(v);
+    else if (strcmp(k, "DRIVE_WEBHOOK_URL") == 0) str_lcpy(cfg->drive_webhook_url, v, sizeof(cfg->drive_webhook_url));
+    else if (strcmp(k, "DRIVE_UPLOAD_AUDIO") == 0) { bool b; if (parse_bool_str(v, &b)) cfg->drive_upload_audio = b; }
+    else if (strcmp(k, "DRIVE_UPLOAD_LOGS") == 0) { bool b; if (parse_bool_str(v, &b)) cfg->drive_upload_logs = b; }
+}
+
+void config_init_defaults(screener_config_t *cfg) {
+    memset(cfg, 0, sizeof(*cfg));
+    str_lcpy(cfg->provider, "gemini", sizeof(cfg->provider));
+    str_lcpy(cfg->owner_name, "the owner", sizeof(cfg->owner_name));
+    str_lcpy(cfg->gemini_model, "gemini-live-1", sizeof(cfg->gemini_model));
+    str_lcpy(cfg->gemini_voice, "en-in-csagent-1", sizeof(cfg->gemini_voice));
+    str_lcpy(cfg->openai_model, "gpt-realtime-2", sizeof(cfg->openai_model));
+    str_lcpy(cfg->openai_voice, "cedar", sizeof(cfg->openai_voice));
+    str_lcpy(cfg->sip_realm, "*", sizeof(cfg->sip_realm));
+    str_lcpy(cfg->sip_user_agent, "RusTone/1.0.0", sizeof(cfg->sip_user_agent));
+    str_lcpy(cfg->sip_codec, "auto", sizeof(cfg->sip_codec));
+    cfg->sip_answer_delay_ms = 2000;
+    cfg->greeting_delay_ms = 800;
+    cfg->max_call_seconds = 180;
+}
+
+static char *replace_all(const char *src, const char *needle, const char *repl) {
+    strbuf_t sb;
+    strbuf_init(&sb, strlen(src) + 64);
+    size_t nlen = strlen(needle);
+    size_t rlen = strlen(repl);
+    const char *p = src;
+    while (*p) {
+        const char *hit = strstr(p, needle);
+        if (!hit) {
+            strbuf_append(&sb, p, strlen(p));
+            break;
+        }
+        strbuf_append(&sb, p, (size_t)(hit - p));
+        strbuf_append(&sb, repl, rlen);
+        p = hit + nlen;
+    }
+    return sb.data;
+}
+
+bool config_render_prompt(screener_config_t *cfg, const char *template_text) {
+    if (!template_text) return false;
+    const char *hi = cfg->owner_name_hi[0] ? cfg->owner_name_hi : cfg->owner_name;
+    char *s1 = replace_all(template_text, "{OWNER_NAME}", cfg->owner_name);
+    if (!s1) return false;
+    char *s2 = replace_all(s1, "{OWNER_NAME_HI}", hi);
+    free(s1);
+    if (!s2) return false;
+    free(cfg->prompt);
+    cfg->prompt = s2;
+    return true;
+}
+
+static const char *find_prompt_path(const screener_config_t *cfg) {
+    if (cfg->prompt_file[0] && access(cfg->prompt_file, R_OK) == 0) return cfg->prompt_file;
+    static const char *candidates[] = {
+        "screening.md",
+        "screener/prompts/screening.md",
+        "../screener/prompts/screening.md",
+        "/etc/airfiber-screener/screening.md",
+    };
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        if (access(candidates[i], R_OK) == 0) return candidates[i];
+    }
+    return NULL;
+}
+
+static bool load_prompt_file(screener_config_t *cfg) {
+    const char *path = find_prompt_path(cfg);
+    if (!path) {
+        static const char fallback[] =
+            "You are the male AI assistant of {OWNER_NAME}. Reply briefly in the caller's language "
+            "(English, Hindi, or Hinglish), call classify_call, and end_call after your closing.";
+        return config_render_prompt(cfg, fallback);
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > 65536) { fclose(f); return false; }
+    char *buf = malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return false; }
+    size_t got = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    buf[got] = '\0';
+    bool ok = config_render_prompt(cfg, buf);
+    free(buf);
+    return ok;
+}
+
+static void parse_env_file(screener_config_t *cfg, const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+        char *s = str_trim(line);
+        if (*s == '\0' || *s == '#') continue;
+        char *eq = strchr(s, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        char *k = str_trim(s);
+        char *v = str_trim(eq + 1);
+        size_t vlen = strlen(v);
+        if (vlen >= 2 && ((v[0] == '"' && v[vlen - 1] == '"') || (v[0] == '\'' && v[vlen - 1] == '\''))) {
+            v[vlen - 1] = '\0';
+            v++;
+        }
+        apply_kv(cfg, k, v);
+    }
+    fclose(f);
+}
+
+bool config_load(screener_config_t *cfg, const char *path) {
+    config_init_defaults(cfg);
+    if (path && *path) {
+        if (access(path, R_OK) != 0) return false;
+        parse_env_file(cfg, path);
+    } else {
+        static const char *defaults[] = {
+            "screener.conf", ".env", "../.env", "/etc/airfiber-screener/screener.conf"
+        };
+        for (size_t i = 0; i < sizeof(defaults) / sizeof(defaults[0]); i++) {
+            if (access(defaults[i], R_OK) == 0) {
+                parse_env_file(cfg, defaults[i]);
+                break;
+            }
+        }
+    }
+    static const char *env_keys[] = {
+        "PROVIDER", "OWNER_NAME", "OWNER_NAME_HI",
+        "GEMINI_API_KEY", "GEMINI_MODEL", "GEMINI_VOICE",
+        "OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_VOICE",
+        "TELEGRAM_TOKEN", "TELEGRAM_CHAT_ID",
+        "SIP_IDENTITY", "SIP_REGISTRAR", "SIP_PROXY", "SIP_USERNAME", "SIP_PASSWORD",
+        "SIP_REALM", "SIP_INSTANCE_ID", "SIP_USER_AGENT", "SIP_VERIFY_SERVER",
+        "SIP_CODEC", "SIP_ANSWER_DELAY", "GREETING", "GREETING_DELAY",
+        "PROMPT_FILE", "MAX_CALL_SECONDS",
+        "DRIVE_WEBHOOK_URL", "DRIVE_UPLOAD_AUDIO", "DRIVE_UPLOAD_LOGS",
+    };
+    for (size_t i = 0; i < sizeof(env_keys) / sizeof(env_keys[0]); i++) {
+        const char *ev = getenv(env_keys[i]);
+        if (ev) apply_kv(cfg, env_keys[i], ev);
+    }
+    return load_prompt_file(cfg);
+}
+
+bool config_validate(const screener_config_t *cfg, run_mode_t mode, char *err, size_t err_cap) {
+    if (strcmp(cfg->provider, "gemini") != 0 && strcmp(cfg->provider, "openai") != 0) {
+        str_lcpy(err, "PROVIDER must be gemini or openai", err_cap);
+        return false;
+    }
+    if (cfg->max_call_seconds <= 0 || cfg->max_call_seconds > 600) {
+        str_lcpy(err, "MAX_CALL_SECONDS must be between 1 and 600", err_cap);
+        return false;
+    }
+    if (strcmp(cfg->sip_codec, "auto") != 0 && strcmp(cfg->sip_codec, "amr") != 0 &&
+        strcmp(cfg->sip_codec, "pcmu") != 0 && strcmp(cfg->sip_codec, "pcma") != 0) {
+        str_lcpy(err, "SIP_CODEC must be auto, amr, pcmu, or pcma", err_cap);
+        return false;
+    }
+#ifndef HAVE_AMR
+    if (strcmp(cfg->sip_codec, "amr") == 0) {
+        str_lcpy(err, "SIP_CODEC=amr requested but binary was built without AMR support", err_cap);
+        return false;
+    }
+#endif
+    if (mode == MODE_DOCTOR) return true;
+    if (!cfg->sip_identity[0] || !cfg->sip_registrar[0] || !cfg->sip_username[0] || !cfg->sip_password[0]) {
+        str_lcpy(err, "Missing SIP_IDENTITY, SIP_REGISTRAR, SIP_USERNAME, or SIP_PASSWORD", err_cap);
+        return false;
+    }
+    if (mode == MODE_ECHO) return true;
+    if (strcmp(cfg->provider, "gemini") == 0 && !cfg->gemini_api_key[0]) {
+        str_lcpy(err, "Missing GEMINI_API_KEY", err_cap);
+        return false;
+    }
+    if (strcmp(cfg->provider, "openai") == 0 && !cfg->openai_api_key[0]) {
+        str_lcpy(err, "Missing OPENAI_API_KEY", err_cap);
+        return false;
+    }
+    if (!cfg->telegram_token[0] || cfg->telegram_chat_id <= 0) {
+        str_lcpy(err, "Missing TELEGRAM_TOKEN or positive TELEGRAM_CHAT_ID", err_cap);
+        return false;
+    }
+    return true;
+}
+
+void config_free(screener_config_t *cfg) {
+    free(cfg->prompt);
+    cfg->prompt = NULL;
+}

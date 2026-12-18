@@ -1,0 +1,78 @@
+CC ?= cc
+UNAME_S := $(shell uname -s)
+
+ifeq ($(UNAME_S),Darwin)
+  OPENSSL_PREFIX ?= $(shell brew --prefix openssl@3 2>/dev/null || echo /usr/local/opt/openssl@3)
+  AMR_PREFIX     ?= $(shell brew --prefix opencore-amr 2>/dev/null || echo /usr/local/opt/opencore-amr)
+endif
+
+USE_AMR ?= 1
+TLS_BACKEND ?= openssl
+
+CFLAGS ?= -O2 -Wall -Wextra -Werror=implicit-function-declaration
+CFLAGS += -std=c11 -D_POSIX_C_SOURCE=200809L -Isrc
+
+ifeq ($(TLS_BACKEND),mbedtls)
+  ifdef MBEDTLS_PREFIX
+    CFLAGS  += -I$(MBEDTLS_PREFIX)/include
+    LDFLAGS += -L$(MBEDTLS_PREFIX)/lib
+  endif
+  TLS_SRCS = src/tls_mbedtls.c
+  TLS_LIBS = -lmbedtls -lmbedx509 -lmbedcrypto
+else
+  ifdef OPENSSL_PREFIX
+    CFLAGS  += -I$(OPENSSL_PREFIX)/include
+    LDFLAGS += -L$(OPENSSL_PREFIX)/lib
+  endif
+  TLS_SRCS = src/tls_openssl.c
+  TLS_LIBS = -lssl -lcrypto
+endif
+
+ifeq ($(USE_AMR),1)
+  CFLAGS += -DHAVE_AMR
+  ifdef AMR_PREFIX
+    CFLAGS  += -I$(AMR_PREFIX)/include
+    LDFLAGS += -L$(AMR_PREFIX)/lib
+  endif
+  AMR_LIBS = -lopencore-amrnb
+endif
+
+LIBS = $(LDFLAGS) $(TLS_LIBS) $(AMR_LIBS) -lpthread
+
+CORE_SRCS = \
+	src/util.c \
+	src/json.c \
+	src/config.c \
+	$(TLS_SRCS) \
+	src/http.c \
+	src/ws.c \
+	src/audio.c \
+	src/sip.c \
+	src/ai.c \
+	src/telegram.c \
+	src/drive.c
+
+BIN = airfiber-screener
+TEST_BIN = test_all
+OPENWRT_TAG ?= ramips-mt76x8-23.05.5
+
+.PHONY: all test openwrt clean
+
+all: $(BIN)
+
+$(BIN): $(CORE_SRCS) src/main.c
+	$(CC) $(CFLAGS) -o $@ $^ $(LIBS)
+
+$(TEST_BIN): $(CORE_SRCS) tests/test_all.c
+	$(CC) $(CFLAGS) -o $@ $^ $(LIBS)
+
+test: $(TEST_BIN)
+	./$(TEST_BIN)
+
+openwrt:
+	mkdir -p build/openwrt
+	docker build --platform=linux/amd64 --build-arg OPENWRT_TAG=$(OPENWRT_TAG) -f Dockerfile.openwrt -o type=local,dest=build/openwrt .
+	ls -lh build/openwrt/$(BIN)
+
+clean:
+	rm -rf $(BIN) $(TEST_BIN) build *.o *.dSYM

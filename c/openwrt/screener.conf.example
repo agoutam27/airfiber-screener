@@ -1,0 +1,44 @@
+# Copy to /etc/airfiber-screener/screener.conf on the OpenWrt router (chmod 600).
+PROVIDER=openai
+OWNER_NAME=YourName
+OWNER_NAME_HI=
+
+# --- AI Provider ---
+OPENAI_API_KEY=
+OPENAI_MODEL=gpt-realtime-2
+OPENAI_VOICE=cedar
+
+GEMINI_API_KEY=
+GEMINI_MODEL=gemini-live-1
+GEMINI_VOICE=en-in-csagent-1
+
+# --- Telegram ---
+TELEGRAM_TOKEN=
+TELEGRAM_CHAT_ID=
+
+# --- JioFiber / AirFiber SIP ---
+SIP_IDENTITY=
+SIP_REGISTRAR=
+SIP_PROXY=
+SIP_USERNAME=
+SIP_PASSWORD=
+SIP_REALM=CIRCLE.wln.ims.jio.com
+SIP_INSTANCE_ID=
+SIP_USER_AGENT=RusTone/1.0.0
+SIP_VERIFY_SERVER=false
+# auto picks PCMU/PCMA for OpenAI (lowest CPU) or AMR when needed.
+SIP_CODEC=auto
+SIP_ANSWER_DELAY=2.0
+
+# --- Greeting & Prompt ---
+# Optional 8 kHz or 16 kHz mono PCM16 WAV (leave empty to skip greeting audio).
+GREETING=/etc/airfiber-screener/greeting.wav
+GREETING_DELAY=0.8
+PROMPT_FILE=/etc/airfiber-screener/screening.md
+MAX_CALL_SECONDS=180
+
+# --- Optional Google Drive Post-Call Upload (via Apps Script webhook) ---
+# Keeps call audio in RAM (~1.4 MB max for 180s) only if DRIVE_UPLOAD_AUDIO=true.
+DRIVE_WEBHOOK_URL=
+DRIVE_UPLOAD_AUDIO=false
+DRIVE_UPLOAD_LOGS=false

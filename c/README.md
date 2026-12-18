@@ -1,0 +1,120 @@
+# AirFiber Call Screener — Native C (OpenWrt / Low-RAM)
+
+A standalone C11 implementation of the Jio AirFiber AI call screener built for memory-constrained OpenWrt routers such as the **Xiaomi Mi WiFi 3C** (`mipsel_24kc`, 64 MB RAM, 16 MB flash, no USB).
+
+## Why a separate C build
+
+- **Tiny footprint:** ~100 KB stripped binary + ~2–5 MB runtime RAM (vs ~150 MB disk / ~70 MB RAM for Python + `pjsua2` + `ffmpeg`).
+- **Zero flash writes:** runs in a single `poll()` loop + lightweight Telegram pthreads. No `ffmpeg`, no local WAV/OGG files on SPI NOR flash.
+- **Both AI providers:**
+  - **OpenAI Realtime (`PROVIDER=openai`):** sends and receives native 8 kHz G.711 μ-law (`audio/pcmu`) — zero resampling and ~0% codec CPU when `SIP_CODEC=auto` picks `PCMU`/`PCMA`.
+  - **Gemini Live (`PROVIDER=gemini`):** sends native 8 kHz PCM and downsamples 24 kHz output 3:1 with integer math (no FPU required).
+- **Both SIP codecs:** `PCMU`/`PCMA` and `AMR/8000` (RFC 4867 bandwidth-efficient & octet-aligned via `libopencore-amrnb` with `mode-set=0..7`).
+- **Optional Google Drive upload:** set `DRIVE_WEBHOOK_URL` (via [scripts/drive-webhook.gs](scripts/drive-webhook.gs)) to upload call JSON, an in-RAM 8 kHz μ-law WAV (~1.4 MB max for 180 s), and recent logs after the call ends.
+
+---
+
+## Build & test on macOS (local check)
+
+Requires Xcode CLI tools, Homebrew `openssl@3`, and `opencore-amr`:
+
+```sh
+cd c
+make
+make test
+./airfiber-screener -c ../.env doctor
+```
+
+To test directly on your Mac with your existing `.env`:
+
+```sh
+./airfiber-screener -c ../.env echo   # SIP + greeting + audio echo
+./airfiber-screener -c ../.env run    # Full AI screener + Telegram
+```
+
+*(Make sure RusTone and the Python screener are stopped first.)*
+
+---
+
+## Cross-compile & deploy to Xiaomi Mi WiFi 3C (OpenWrt)
+
+### 1. Check your router first
+
+SSH into your Mi 3C (`root@192.168.2.1`) and check OpenWrt version, free RAM/flash, and SSL libraries:
+
+```sh
+cat /etc/openwrt_release
+free -m
+df -h
+opkg list-installed | grep -E 'mbedtls|ca-bundle'
+```
+
+Make sure `libmbedtls` (pre-installed in OpenWrt) and `ca-bundle` are present (if missing: `opkg update && opkg install libmbedtls ca-bundle`).
+
+### 2. Cross-compile via Docker
+
+Start Docker Desktop on your Mac, then run:
+
+```sh
+cd c
+make openwrt
+```
+
+*(Set `OPENWRT_TAG=ramips-mt76x8-24.10.0` if your Mi 3C runs OpenWrt 24.10 instead of 23.05.5.)*
+
+This produces the stripped MIPS binary at `c/build/openwrt/airfiber-screener`.
+
+### 3. Copy files to the Mi 3C
+
+```sh
+scp -O build/openwrt/airfiber-screener root@192.168.2.1:/usr/bin/airfiber-screener
+ssh root@192.168.2.1 'mkdir -p /etc/airfiber-screener'
+scp -O openwrt/screener.conf.example root@192.168.2.1:/etc/airfiber-screener/screener.conf
+scp -O ../screener/prompts/screening.md root@192.168.2.1:/etc/airfiber-screener/screening.md
+scp -O openwrt/airfiber-screener.init root@192.168.2.1:/etc/init.d/airfiber-screener
+```
+
+*(Optional: copy an 8 kHz or 16 kHz mono PCM16 WAV greeting to `/etc/airfiber-screener/greeting.wav`, or leave `GREETING=` empty to save flash.)*
+
+### 4. Configure, allow RTP on WAN, and start
+
+On the router (`ssh root@192.168.2.1`):
+
+1. Edit `/etc/airfiber-screener/screener.conf` (`chmod 600`) with your `PROVIDER`, API key, `TELEGRAM_*`, and `SIP_*` settings from RusTone.
+2. Verify everything loads:
+   ```sh
+   /usr/bin/airfiber-screener -c /etc/airfiber-screener/screener.conf doctor
+   ```
+3. Allow incoming RTP from your Jio router (`192.168.31.1`) if your `wan` zone has `input REJECT`:
+   ```sh
+   uci add firewall rule
+   uci set firewall.@rule[-1].name='Allow-Jio-RTP'
+   uci set firewall.@rule[-1].src='wan'
+   uci set firewall.@rule[-1].src_ip='192.168.31.1'
+   uci set firewall.@rule[-1].proto='udp'
+   uci set firewall.@rule[-1].target='ACCEPT'
+   uci commit firewall
+   /etc/init.d/firewall reload
+   ```
+4. Enable and start the background service (`procd` runs it at `nice -10` so calls stay smooth alongside WireGuard):
+   ```sh
+   chmod +x /etc/init.d/airfiber-screener
+   /etc/init.d/airfiber-screener enable
+   /etc/init.d/airfiber-screener start
+   logread -f -e airfiber-screener
+   ```
+
+---
+
+## Optional: upload call recordings & logs to Google Drive
+
+Since the Mi 3C only has 16 MB of flash, recordings are never saved to disk. If you want call audio and debug logs archived:
+
+1. Create a Google Apps Script Web App using [scripts/drive-webhook.gs](scripts/drive-webhook.gs) (deploy as **Me**, access **Anyone**).
+2. In `screener.conf`, set:
+   ```ini
+   DRIVE_WEBHOOK_URL=https://script.google.com/macros/s/YOUR_ID/exec
+   DRIVE_UPLOAD_AUDIO=true
+   DRIVE_UPLOAD_LOGS=true
+   ```
+   Audio is buffered in RAM (~1.4 MB max for 180 s as 8 kHz μ-law WAV), uploaded over HTTPS right after the call ends, and freed immediately. Leave `DRIVE_UPLOAD_AUDIO=false` if RAM is tight.

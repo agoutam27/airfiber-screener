@@ -1,0 +1,8 @@
+build/
+airfiber-screener
+test_all
+*.o
+*.a
+screener.conf
+*.wav
+*.log

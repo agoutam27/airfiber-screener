@@ -1,0 +1,21 @@
+#!/bin/sh /etc/rc.common
+# OpenWrt procd init script for airfiber-screener
+# Copy to /etc/init.d/airfiber-screener, chmod +x, then enable & start.
+
+START=95
+STOP=10
+USE_PROCD=1
+
+BIN=/usr/bin/airfiber-screener
+CONF=/etc/airfiber-screener/screener.conf
+
+start_service() {
+	procd_open_instance
+	procd_set_param command "$BIN" -c "$CONF" run
+	procd_set_param nice -10
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_set_param file "$CONF"
+	procd_close_instance
+}

@@ -1,0 +1,460 @@
+#include "ai.h"
+#include "audio.h"
+#include "json.h"
+#include "ws.h"
+
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct ai_client {
+    bool is_openai;
+    ws_conn_t *ws;
+    ai_callbacks_t cbs;
+    void *ud;
+
+    /* Reusable decode scratch buffer + Gemini 24k->8k residual phase bytes */
+    uint8_t *scratch;
+    size_t scratch_cap;
+    uint8_t gem_rem[6];
+    size_t gem_rem_len;
+};
+
+static void append_tools_json(strbuf_t *sb, bool openai_format) {
+    static const char *props =
+        "\"category\":{\"type\":\"string\",\"enum\":[\"spam\",\"job\",\"other\"]},"
+        "\"caller_name\":{\"type\":\"string\",\"description\":\"Caller's name as they said it.\"},"
+        "\"company\":{\"type\":\"string\",\"description\":\"Company or organisation, if any.\"},"
+        "\"role\":{\"type\":\"string\",\"description\":\"Job title or position (job calls).\"},"
+        "\"purpose\":{\"type\":\"string\",\"description\":\"Why they called, in a few words.\"},"
+        "\"message\":{\"type\":\"string\",\"description\":\"Message for the owner in English.\"},"
+        "\"callback\":{\"type\":\"string\",\"description\":\"Callback number or time.\"},"
+        "\"urgency\":{\"type\":\"string\",\"description\":\"Any deadline or urgency.\"},"
+        "\"language\":{\"type\":\"string\",\"enum\":[\"english\",\"hindi\",\"hinglish\"]},"
+        "\"summary\":{\"type\":\"string\",\"description\":\"One-sentence English summary.\"}";
+    static const char *req = "[\"category\",\"purpose\",\"language\",\"summary\"]";
+
+    if (openai_format) {
+        strbuf_appendf(sb,
+                       "[{"
+                       "\"type\":\"function\",\"name\":\"classify_call\","
+                       "\"description\":\"Classify the call and record details collected so far. Call again whenever you learn more.\","
+                       "\"parameters\":{\"type\":\"object\",\"properties\":{%s},\"required\":%s}"
+                       "},{"
+                       "\"type\":\"function\",\"name\":\"end_call\","
+                       "\"description\":\"End the call after speaking a polite closing.\","
+                       "\"parameters\":{\"type\":\"object\",\"properties\":{\"category\":{\"type\":\"string\",\"enum\":[\"spam\",\"job\",\"other\",\"other_language\"]}},\"required\":[\"category\"]}"
+                       "}]",
+                       props, req);
+    } else {
+        strbuf_appendf(sb,
+                       "[{\"functionDeclarations\":[{"
+                       "\"name\":\"classify_call\","
+                       "\"description\":\"Classify the call and record details collected so far. Call again whenever you learn more.\","
+                       "\"parameters\":{\"type\":\"OBJECT\",\"properties\":{%s},\"required\":%s}"
+                       "},{"
+                       "\"name\":\"end_call\","
+                       "\"description\":\"End the call after speaking a polite closing.\","
+                       "\"parameters\":{\"type\":\"OBJECT\",\"properties\":{\"category\":{\"type\":\"STRING\",\"enum\":[\"spam\",\"job\",\"other\",\"other_language\"]}},\"required\":[\"category\"]}"
+                       "}]}]",
+                       props, req);
+    }
+}
+
+bool ai_build_setup_json(const screener_config_t *cfg, strbuf_t *sb) {
+    if (!cfg || !sb) return false;
+    if (strcmp(cfg->provider, "openai") == 0) {
+        strbuf_append_lit(sb, "{\"type\":\"session.update\",\"session\":{\"type\":\"realtime\",\"model\":");
+        jbuf_append_str(sb, cfg->openai_model);
+        strbuf_append_lit(sb, ",\"instructions\":");
+        jbuf_append_str(sb, cfg->prompt ? cfg->prompt : "");
+        strbuf_append_lit(sb,
+                          ",\"output_modalities\":[\"audio\"],"
+                          "\"audio\":{\"input\":{\"format\":{\"type\":\"audio/pcmu\"},"
+                          "\"transcription\":{\"model\":\"gpt-4o-transcribe\","
+                          "\"prompt\":\"Indian phone call in English, Hindi, or Hinglish. "
+                          "Transcribe Hindi in Devanagari script and English in Latin script. Never use Urdu or Arabic script.\"},"
+                          "\"turn_detection\":{\"type\":\"server_vad\"}},"
+                          "\"output\":{\"format\":{\"type\":\"audio/pcmu\"},\"voice\":");
+        jbuf_append_str(sb, cfg->openai_voice[0] ? cfg->openai_voice : "cedar");
+        strbuf_append_lit(sb, "}},\"tools\":");
+        append_tools_json(sb, true);
+        return strbuf_append_lit(sb, ",\"tool_choice\":\"auto\"}}");
+    }
+
+    char model_path[128];
+    snprintf(model_path, sizeof(model_path), "models/%s", cfg->gemini_model);
+    strbuf_append_lit(sb, "{\"setup\":{\"model\":");
+    jbuf_append_str(sb, model_path);
+    strbuf_append_lit(sb, ",\"generationConfig\":{\"responseModalities\":[\"AUDIO\"]");
+    if (cfg->gemini_voice[0]) {
+        strbuf_append_lit(sb, ",\"speechConfig\":{\"voiceConfig\":{\"prebuiltVoiceConfig\":{\"voiceName\":");
+        jbuf_append_str(sb, cfg->gemini_voice);
+        strbuf_append_lit(sb, "}}}");
+    }
+    strbuf_append_lit(sb, "},\"systemInstruction\":{\"parts\":[{\"text\":");
+    jbuf_append_str(sb, cfg->prompt ? cfg->prompt : "");
+    strbuf_append_lit(sb, "}]},\"inputAudioTranscription\":{},\"outputAudioTranscription\":{},\"tools\":");
+    append_tools_json(sb, false);
+    return strbuf_append_lit(sb, "}}");
+}
+
+static bool valid_category(const char *cat, bool allow_other_lang) {
+    if (!cat) return false;
+    if (strcmp(cat, "spam") == 0 || strcmp(cat, "job") == 0 || strcmp(cat, "other") == 0) return true;
+    return allow_other_lang && strcmp(cat, "other_language") == 0;
+}
+
+static bool extract_classify(const jval_t *args, call_classification_t *out) {
+    if (!args || args->type != JSON_OBJECT) return false;
+    const char *cat = json_get_str(args, "category");
+    const char *sum = json_get_str(args, "summary");
+    if (!valid_category(cat, false) || !sum || !*sum) return false;
+
+    memset(out, 0, sizeof(*out));
+    str_lcpy(out->category, cat, sizeof(out->category));
+    str_lcpy(out->summary, sum, sizeof(out->summary));
+    const char *s;
+    if ((s = json_get_str(args, "caller_name")) != NULL) str_lcpy(out->caller_name, s, sizeof(out->caller_name));
+    if ((s = json_get_str(args, "company")) != NULL)     str_lcpy(out->company, s, sizeof(out->company));
+    if ((s = json_get_str(args, "role")) != NULL)        str_lcpy(out->role, s, sizeof(out->role));
+    if ((s = json_get_str(args, "purpose")) != NULL)     str_lcpy(out->purpose, s, sizeof(out->purpose));
+    if ((s = json_get_str(args, "message")) != NULL)     str_lcpy(out->message, s, sizeof(out->message));
+    if ((s = json_get_str(args, "callback")) != NULL)    str_lcpy(out->callback, s, sizeof(out->callback));
+    if ((s = json_get_str(args, "urgency")) != NULL)     str_lcpy(out->urgency, s, sizeof(out->urgency));
+    if ((s = json_get_str(args, "language")) != NULL)    str_lcpy(out->language, s, sizeof(out->language));
+    return true;
+}
+
+static bool wait_ws_json(ws_conn_t *ws, int timeout_ms, jval_t **out_doc) {
+    uint64_t deadline = now_ms() + (uint64_t)timeout_ms;
+    while (1) {
+        uint8_t op = 0;
+        char *msg = NULL;
+        size_t len = 0;
+        int r = ws_poll_recv(ws, &op, &msg, &len);
+        if (r < 0) return false;
+        if (r > 0) {
+            jval_t *doc = json_parse(msg, len);
+            free(msg);
+            if (doc) { *out_doc = doc; return true; }
+            return false;
+        }
+        if (ws_has_pending(ws)) continue;
+        int rem = (int)(deadline > now_ms() ? deadline - now_ms() : 0);
+        if (rem <= 0) return false;
+        struct pollfd pfd = { .fd = ws_fd(ws), .events = POLLIN };
+        poll(&pfd, 1, rem > 100 ? 100 : rem);
+    }
+}
+
+ai_client_t *ai_connect(const screener_config_t *cfg, const ai_callbacks_t *cbs, void *userdata) {
+    bool is_openai = strcmp(cfg->provider, "openai") == 0;
+    ws_conn_t *ws = NULL;
+
+    if (is_openai) {
+        char url[384], hdr[384];
+        snprintf(url, sizeof(url), "wss://api.openai.com/v1/realtime?model=%s", cfg->openai_model);
+        snprintf(hdr, sizeof(hdr), "Authorization: Bearer %s\r\n", cfg->openai_api_key);
+        ws = ws_connect(url, hdr, 15000);
+        if (!ws) return NULL;
+    } else {
+        char url[512];
+        snprintf(url, sizeof(url),
+                 "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=%s",
+                 cfg->gemini_api_key);
+        ws = ws_connect(url, NULL, 15000);
+        if (!ws) return NULL;
+    }
+
+    strbuf_t sb;
+    strbuf_init(&sb, 4096);
+    bool built = ai_build_setup_json(cfg, &sb);
+    bool sent = built && ws_send_text(ws, sb.data, sb.len);
+    strbuf_free(&sb);
+    if (!sent) { ws_close(ws); return NULL; }
+
+    uint64_t deadline = now_ms() + 20000ULL;
+    bool ready = false;
+    while (now_ms() < deadline) {
+        int rem = (int)(deadline - now_ms());
+        jval_t *doc = NULL;
+        if (!wait_ws_json(ws, rem > 0 ? rem : 1, &doc)) break;
+        if (is_openai) {
+            const char *t = json_get_str(doc, "type");
+            if (t && strcmp(t, "session.updated") == 0) { json_free(doc); ready = true; break; }
+            if (t && strcmp(t, "error") == 0) {
+                const jval_t *err = json_get(doc, "error");
+                const char *emsg = json_get_str(err, "message");
+                log_msg(LOG_ERROR, "OpenAI rejected session: %s", emsg ? emsg : "unknown");
+                json_free(doc);
+                break;
+            }
+        } else {
+            if (json_get(doc, "setupComplete") != NULL) { json_free(doc); ready = true; break; }
+            const jval_t *err = json_get(doc, "error");
+            if (err != NULL) {
+                const char *emsg = json_get_str(err, "message");
+                log_msg(LOG_ERROR, "Gemini rejected setup: %s", emsg ? emsg : "unknown");
+                json_free(doc);
+                break;
+            }
+        }
+        json_free(doc);
+    }
+    if (!ready) { ws_close(ws); return NULL; }
+
+    ai_client_t *ai = calloc(1, sizeof(ai_client_t));
+    if (!ai) { ws_close(ws); return NULL; }
+    ai->is_openai = is_openai;
+    ai->ws = ws;
+    if (cbs) ai->cbs = *cbs;
+    ai->ud = userdata;
+    return ai;
+}
+
+int ai_fd(const ai_client_t *ai) {
+    return ai && ai->ws ? ws_fd(ai->ws) : -1;
+}
+
+bool ai_has_pending(const ai_client_t *ai) {
+    return ai && ai->ws ? ws_has_pending(ai->ws) : false;
+}
+
+bool ai_send_audio(ai_client_t *ai, const int16_t *pcm8k, size_t samples) {
+    if (!ai || !ai->ws || !pcm8k || samples == 0) return false;
+    /* Process in chunks up to 800 samples (100 ms @ 8 kHz) */
+    size_t off = 0;
+    while (off < samples) {
+        size_t chunk = samples - off;
+        if (chunk > 800) chunk = 800;
+        char b64[2200];
+        if (ai->is_openai) {
+            uint8_t ulaw[800];
+            pcm16_to_ulaw_buf(pcm8k + off, ulaw, chunk);
+            if (base64_encode(ulaw, chunk, b64, sizeof(b64)) == 0) return false;
+            char msg[2400];
+            int n = snprintf(msg, sizeof(msg),
+                             "{\"type\":\"input_audio_buffer.append\",\"audio\":\"%s\"}", b64);
+            if (n <= 0 || (size_t)n >= sizeof(msg) || !ws_send_text(ai->ws, msg, (size_t)n)) return false;
+        } else {
+            uint8_t le[1600];
+            for (size_t i = 0; i < chunk; i++) {
+                le[i * 2] = (uint8_t)(pcm8k[off + i] & 0xFF);
+                le[i * 2 + 1] = (uint8_t)((pcm8k[off + i] >> 8) & 0xFF);
+            }
+            if (base64_encode(le, chunk * 2, b64, sizeof(b64)) == 0) return false;
+            char msg[2500];
+            int n = snprintf(msg, sizeof(msg),
+                             "{\"realtimeInput\":{\"audio\":{\"mimeType\":\"audio/pcm;rate=8000\",\"data\":\"%s\"}}}",
+                             b64);
+            if (n <= 0 || (size_t)n >= sizeof(msg) || !ws_send_text(ai->ws, msg, (size_t)n)) return false;
+        }
+        off += chunk;
+    }
+    return true;
+}
+
+static uint8_t *ensure_scratch(ai_client_t *ai, size_t need) {
+    if (need <= ai->scratch_cap) return ai->scratch;
+    size_t ncap = need < 4096 ? 4096 : need;
+    uint8_t *nb = realloc(ai->scratch, ncap);
+    if (!nb) return NULL;
+    ai->scratch = nb;
+    ai->scratch_cap = ncap;
+    return ai->scratch;
+}
+
+static void handle_tool_call(ai_client_t *ai, const char *id, const char *name, const jval_t *args) {
+    bool ok = false;
+    if (name && strcmp(name, "classify_call") == 0) {
+        call_classification_t cls;
+        if (extract_classify(args, &cls)) {
+            ok = true;
+            if (ai->cbs.on_classified) ai->cbs.on_classified(ai->ud, &cls);
+        }
+    } else if (name && strcmp(name, "end_call") == 0) {
+        const char *cat = json_get_str(args, "category");
+        if (valid_category(cat, true)) {
+            ok = true;
+            if (ai->cbs.on_end_call) ai->cbs.on_end_call(ai->ud, cat);
+        }
+    }
+
+    strbuf_t sb;
+    strbuf_init(&sb, 256);
+    if (ai->is_openai) {
+        strbuf_append_lit(&sb, "{\"type\":\"conversation.item.create\",\"item\":{\"type\":\"function_call_output\",\"call_id\":");
+        jbuf_append_str(&sb, id ? id : "");
+        strbuf_appendf(&sb, ",\"output\":\"{\\\"ok\\\":%s}\"}}", ok ? "true" : "false");
+        ws_send_text(ai->ws, sb.data, sb.len);
+        if (!name || strcmp(name, "end_call") != 0) {
+            ws_send_text(ai->ws, "{\"type\":\"response.create\"}", 26);
+        }
+    } else {
+        strbuf_append_lit(&sb, "{\"toolResponse\":{\"functionResponses\":[{\"id\":");
+        jbuf_append_str(&sb, id ? id : "");
+        strbuf_append_lit(&sb, ",\"name\":");
+        jbuf_append_str(&sb, name ? name : "");
+        strbuf_appendf(&sb, ",\"response\":{\"ok\":%s}}]}}", ok ? "true" : "false");
+        ws_send_text(ai->ws, sb.data, sb.len);
+    }
+    strbuf_free(&sb);
+}
+
+static void handle_openai_msg(ai_client_t *ai, const jval_t *doc) {
+    const char *kind = json_get_str(doc, "type");
+    if (!kind) return;
+
+    if (strcmp(kind, "response.output_audio.delta") == 0 || strcmp(kind, "response.audio.delta") == 0) {
+        const char *delta = json_get_str(doc, "delta");
+        if (delta && *delta && ai->cbs.on_audio) {
+            size_t dlen = strlen(delta);
+            size_t max_bytes = (dlen * 3) / 4 + 4;
+            uint8_t *buf = ensure_scratch(ai, max_bytes + max_bytes * sizeof(int16_t) + 2);
+            if (buf) {
+                uint8_t *ulaw = buf;
+                int16_t *pcm = (int16_t *)(buf + ((max_bytes + 1) & ~(size_t)1));
+                size_t n = base64_decode(delta, dlen, ulaw, max_bytes);
+                if (n > 0) {
+                    ulaw_to_pcm16_buf(ulaw, pcm, n);
+                    ai->cbs.on_audio(ai->ud, pcm, n);
+                }
+            }
+        }
+    } else if (strcmp(kind, "input_audio_buffer.speech_started") == 0) {
+        if (ai->cbs.on_interrupted) ai->cbs.on_interrupted(ai->ud);
+    } else if (strcmp(kind, "conversation.item.input_audio_transcription.completed") == 0) {
+        const char *t = json_get_str(doc, "transcript");
+        if (t && *t && ai->cbs.on_transcript) ai->cbs.on_transcript(ai->ud, "caller", t);
+    } else if (strcmp(kind, "response.output_audio_transcript.done") == 0 ||
+               strcmp(kind, "response.audio_transcript.done") == 0) {
+        const char *t = json_get_str(doc, "transcript");
+        if (t && *t && ai->cbs.on_transcript) ai->cbs.on_transcript(ai->ud, "assistant", t);
+    } else if (strcmp(kind, "response.function_call_arguments.done") == 0) {
+        const char *name = json_get_str(doc, "name");
+        const char *cid = json_get_str(doc, "call_id");
+        const char *arg_s = json_get_str(doc, "arguments");
+        jval_t *args = arg_s ? json_parse(arg_s, strlen(arg_s)) : NULL;
+        handle_tool_call(ai, cid, name, args);
+        json_free(args);
+    } else if (strcmp(kind, "response.done") == 0) {
+        const jval_t *resp = json_get(doc, "response");
+        const char *st = json_get_str(resp, "status");
+        if (st && strcmp(st, "failed") == 0) {
+            if (ai->cbs.on_error) ai->cbs.on_error(ai->ud, "OpenAI response failed");
+        } else if (ai->cbs.on_turn_complete) {
+            ai->cbs.on_turn_complete(ai->ud);
+        }
+    } else if (strcmp(kind, "error") == 0) {
+        const jval_t *err = json_get(doc, "error");
+        const char *emsg = json_get_str(err, "message");
+        if (ai->cbs.on_error) ai->cbs.on_error(ai->ud, emsg ? emsg : "OpenAI realtime error");
+    }
+}
+
+static void handle_gemini_msg(ai_client_t *ai, const jval_t *doc) {
+    if (json_get(doc, "goAway") != NULL) {
+        if (ai->cbs.on_error) ai->cbs.on_error(ai->ud, "Gemini requested reconnection");
+        return;
+    }
+
+    const jval_t *sc = json_get(doc, "serverContent");
+    if (sc && sc->type == JSON_OBJECT) {
+        if (json_get_bool(sc, "interrupted", false)) {
+            ai->gem_rem_len = 0;
+            if (ai->cbs.on_interrupted) ai->cbs.on_interrupted(ai->ud);
+        }
+        const jval_t *mt = json_get(sc, "modelTurn");
+        const jval_t *parts = json_get(mt, "parts");
+        if (parts && parts->type == JSON_ARRAY) {
+            for (size_t i = 0; i < parts->u.arr.count; i++) {
+                const jval_t *part = json_at(parts, i);
+                const jval_t *idata = json_get(part, "inlineData");
+                const char *b64 = json_get_str(idata, "data");
+                if (b64 && *b64 && ai->cbs.on_audio) {
+                    size_t blen = strlen(b64);
+                    size_t max_raw = (blen * 3) / 4 + 8 + 6;
+                    uint8_t *raw = ensure_scratch(ai, max_raw + (max_raw / 6 + 4) * sizeof(int16_t));
+                    if (raw) {
+                        if (ai->gem_rem_len > 0) memcpy(raw, ai->gem_rem, ai->gem_rem_len);
+                        size_t nbytes = ai->gem_rem_len +
+                            base64_decode(b64, blen, raw + ai->gem_rem_len, max_raw - ai->gem_rem_len);
+                        /* Downsample whole 6-byte triplets (3 x 24kHz PCM16 -> 1 x 8kHz PCM16) */
+                        size_t usable = (nbytes / 6) * 6;
+                        size_t n8 = usable / 6;
+                        int16_t *pcm8 = (int16_t *)(raw + ((max_raw + 1) & ~(size_t)1));
+                        for (size_t k = 0; k < n8; k++) {
+                            const uint8_t *q = raw + k * 6;
+                            int32_t s0 = (int16_t)(q[0] | (q[1] << 8));
+                            int32_t s1 = (int16_t)(q[2] | (q[3] << 8));
+                            int32_t s2 = (int16_t)(q[4] | (q[5] << 8));
+                            int32_t sum = s0 + s1 + s2;
+                            pcm8[k] = (int16_t)((sum * 21845 + (sum >= 0 ? 32768 : -32768)) >> 16);
+                        }
+                        ai->gem_rem_len = nbytes - usable;
+                        if (ai->gem_rem_len > 0) memcpy(ai->gem_rem, raw + usable, ai->gem_rem_len);
+                        if (n8 > 0) ai->cbs.on_audio(ai->ud, pcm8, n8);
+                    }
+                }
+            }
+        }
+
+        const jval_t *in_t = json_get(sc, "inputTranscription");
+        const char *txt = json_get_str(in_t, "text");
+        if (txt && *txt && ai->cbs.on_transcript) ai->cbs.on_transcript(ai->ud, "caller", txt);
+
+        const jval_t *out_t = json_get(sc, "outputTranscription");
+        txt = json_get_str(out_t, "text");
+        if (txt && *txt && ai->cbs.on_transcript) ai->cbs.on_transcript(ai->ud, "assistant", txt);
+
+        if (json_get_bool(sc, "turnComplete", false) && ai->cbs.on_turn_complete) {
+            ai->cbs.on_turn_complete(ai->ud);
+        }
+    }
+
+    const jval_t *tc = json_get(doc, "toolCall");
+    const jval_t *fcs = json_get(tc, "functionCalls");
+    if (fcs && fcs->type == JSON_ARRAY) {
+        for (size_t i = 0; i < fcs->u.arr.count; i++) {
+            const jval_t *call = json_at(fcs, i);
+            const char *id = json_get_str(call, "id");
+            const char *name = json_get_str(call, "name");
+            const jval_t *args = json_get(call, "args");
+            handle_tool_call(ai, id, name, args);
+        }
+    }
+}
+
+bool ai_poll(ai_client_t *ai) {
+    if (!ai || !ai->ws) return false;
+    while (1) {
+        uint8_t op = 0;
+        char *msg = NULL;
+        size_t len = 0;
+        int r = ws_poll_recv(ai->ws, &op, &msg, &len);
+        if (r < 0) {
+            if (ai->cbs.on_error) ai->cbs.on_error(ai->ud, "AI WebSocket closed");
+            return false;
+        }
+        if (r == 0) break;
+        if (op == WS_OP_TEXT || op == WS_OP_BINARY) {
+            jval_t *doc = json_parse(msg, len);
+            if (doc) {
+                if (ai->is_openai) handle_openai_msg(ai, doc);
+                else handle_gemini_msg(ai, doc);
+                json_free(doc);
+            }
+        }
+        free(msg);
+    }
+    return true;
+}
+
+void ai_close(ai_client_t *ai) {
+    if (!ai) return;
+    ws_close(ai->ws);
+    free(ai->scratch);
+    free(ai);
+}

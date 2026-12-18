@@ -1,0 +1,74 @@
+#ifndef SCREENER_SIP_H
+#define SCREENER_SIP_H
+
+#include "audio.h"
+#include "config.h"
+#include "util.h"
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef enum {
+    SIP_CODEC_NONE = 0,
+    SIP_CODEC_PCMU = 1,
+    SIP_CODEC_PCMA = 2,
+    SIP_CODEC_AMR  = 3,
+} sip_codec_t;
+
+typedef enum {
+    SIP_EV_NONE = 0,
+    SIP_EV_REGISTERED,
+    SIP_EV_INCOMING_RINGING,
+    SIP_EV_INCOMING_ANSWERED,
+    SIP_EV_CALL_ENDED,
+    SIP_EV_ERROR,
+} sip_event_type_t;
+
+typedef struct {
+    char call_id[160];
+    char sip_call_id[160];
+    char caller[96];
+    char caller_uri[256];
+    sip_codec_t codec;
+    int rtp_pt;
+    bool amr_octet_aligned;
+    int amr_mode;
+    uint8_t amr_mode_mask;
+} sip_call_info_t;
+
+typedef struct sip_ctx sip_ctx_t;
+
+sip_ctx_t *sip_create(const screener_config_t *cfg);
+void sip_destroy(sip_ctx_t *ctx);
+
+bool sip_start(sip_ctx_t *ctx);
+int sip_tls_fd(const sip_ctx_t *ctx);
+int sip_rtp_fd(const sip_ctx_t *ctx);
+bool sip_is_registered(const sip_ctx_t *ctx);
+bool sip_in_call(const sip_ctx_t *ctx);
+bool sip_has_pending(const sip_ctx_t *ctx);
+int sip_next_timeout_ms(const sip_ctx_t *ctx);
+const sip_call_info_t *sip_active_call(const sip_ctx_t *ctx);
+
+/* Drive timers, TLS SIP reads, and answer-delay state machine. */
+sip_event_type_t sip_poll(sip_ctx_t *ctx);
+
+/* Read/decode up to max_samples (in 160-sample frames) of 8 kHz PCM16 from RTP. Returns samples decoded. */
+int sip_recv_rtp_pcm(sip_ctx_t *ctx, int16_t *pcm_out, size_t max_samples);
+
+/* Encode/send one 20 ms (160-sample) 8 kHz PCM16 frame to peer RTP. */
+bool sip_send_rtp_pcm(sip_ctx_t *ctx, const int16_t pcm160[160]);
+
+/* Initiate local hangup (sends BYE if call active, or 486 if still ringing). */
+void sip_hangup(sip_ctx_t *ctx);
+
+/* Helpers exposed for unit testing */
+void sip_extract_caller_number(const char *uri, char *out, size_t cap);
+bool sip_parse_uri_hostport(const char *uri, char *host, size_t hcap, int *port, int def_port);
+void sip_compute_digest(const char *username, const char *realm, const char *password,
+                        const char *method, const char *uri, const char *nonce,
+                        const char *qop, const char *nc, const char *cnonce,
+                        char out_hex[33]);
+bool sip_build_register_msg(sip_ctx_t *ctx, const char *auth_hdr, strbuf_t *out);
+
+#endif
