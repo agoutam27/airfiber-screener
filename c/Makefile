@@ -41,6 +41,8 @@ LIBS = $(LDFLAGS) $(TLS_LIBS) $(AMR_LIBS) -lpthread
 
 CORE_SRCS = \
 	src/util.c \
+	src/log.c \
+	src/stats.c \
 	src/json.c \
 	src/config.c \
 	$(TLS_SRCS) \
@@ -71,12 +73,12 @@ $(TEST_BIN): $(CORE_SRCS) tests/test_all.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LIBS)
 
 # ws.c is #included by the test and linked against stub TLS: no tls_*.c here.
-$(TEST_WS_BIN): tests/test_ws_rx.c src/ws.c src/util.c src/http.c
-	$(CC) $(CFLAGS) -g $(WS_TEST_SAN) -o $@ tests/test_ws_rx.c src/util.c src/http.c -lpthread
+$(TEST_WS_BIN): tests/test_ws_rx.c src/ws.c src/util.c src/log.c src/http.c
+	$(CC) $(CFLAGS) -g $(WS_TEST_SAN) -o $@ tests/test_ws_rx.c src/util.c src/log.c src/http.c -lpthread
 
 # telegram.c is #included by the test (static helpers) with stub TLS as well.
-$(TEST_TG_BIN): tests/test_tg_poll.c src/telegram.c src/util.c src/json.c src/http.c
-	$(CC) $(CFLAGS) -g $(WS_TEST_SAN) -o $@ tests/test_tg_poll.c src/util.c src/json.c src/http.c -lpthread
+$(TEST_TG_BIN): tests/test_tg_poll.c src/telegram.c src/util.c src/log.c src/json.c src/http.c
+	$(CC) $(CFLAGS) -g $(WS_TEST_SAN) -o $@ tests/test_tg_poll.c src/util.c src/log.c src/json.c src/http.c -lpthread
 
 test: $(TEST_BIN) $(TEST_WS_BIN) $(TEST_TG_BIN)
 	./$(TEST_BIN)

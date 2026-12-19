@@ -47,6 +47,11 @@ typedef struct {
     bool drive_upload_audio;
     bool drive_upload_logs;
 
+    char log_level[16];         /* "" = not set; see log_parse_level */
+    char log_topics[64];        /* "" = not set; see log_parse_topics */
+    int unknown_keys;           /* keys in the config file we do not recognise */
+    char first_unknown[32];
+
     char *prompt;               /* heap-allocated rendered prompt */
 } screener_config_t;
 

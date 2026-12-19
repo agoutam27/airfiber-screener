@@ -1,6 +1,11 @@
 #!/bin/sh /etc/rc.common
 # OpenWrt procd init script for airfiber-screener
 # Copy to /etc/init.d/airfiber-screener, chmod +x, then enable & start.
+#
+# Logs: stdout/stderr go to the system log (RAM, never flash). Read them with
+#   logread -e airfiber-screener
+# To see more detail, put LOG_LEVEL=debug in the config file and restart the service.
+# See docs/TROUBLESHOOTING.md.
 
 START=95
 STOP=10

@@ -118,3 +118,15 @@ Since the Mi 3C only has 16 MB of flash, recordings are never saved to disk. If 
    DRIVE_UPLOAD_LOGS=true
    ```
    Audio is buffered in RAM (~1.4 MB max for 180 s as 8 kHz μ-law WAV), uploaded over HTTPS right after the call ends, and freed immediately. Leave `DRIVE_UPLOAD_AUDIO=false` if RAM is tight.
+
+---
+
+## Logs and troubleshooting
+
+By default the screener prints a few startup lines and **one `CALL ...` summary line per call**, which is enough to see how a call went. To see more, set `LOG_LEVEL=debug` in the config file (or run with `-v`) and restart; delete the line to go back to quiet. Logs stay in RAM and never touch flash. Keys, tokens and phone numbers are masked.
+
+```sh
+logread -e airfiber-screener | grep CALL    # one line per call
+```
+
+If the AI replies feel slow, or a call goes wrong, start with [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md): it explains each field in the summary line and walks through what to check.

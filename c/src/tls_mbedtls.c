@@ -164,14 +164,17 @@ static tls_conn_t *tls_connect_family(const char *host, int port, bool verify_pe
     if (!host || port <= 0) return NULL;
     if (!g_inited && !tls_global_init()) return NULL;
 
+    uint64_t t_start = now_ms();
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%d", port);
 
     struct addrinfo hints = {0}, *res = NULL;
     hints.ai_family = family;
     hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) {
-        log_msg(LOG_ERROR, "DNS lookup failed for %s:%d", host, port);
+    int gai_rc = getaddrinfo(host, port_str, &hints, &res);
+    uint64_t t_dns = now_ms();
+    if (gai_rc != 0 || !res) {
+        LOG_RL(LOG_ERROR, log_rl_for(host), 60000, LT_NET, "DNS lookup failed for %s:%d", host, port);
         return NULL;
     }
 
@@ -195,8 +198,9 @@ static tls_conn_t *tls_connect_family(const char *host, int port, bool verify_pe
         fd = -1;
     }
     freeaddrinfo(res);
+    uint64_t t_tcp = now_ms();
     if (fd < 0) {
-        log_msg(LOG_ERROR, "TCP connect failed to %s:%d", host, port);
+        LOG_RL(LOG_ERROR, log_rl_for(host), 60000, LT_NET, "TCP connect failed to %s:%d", host, port);
         return NULL;
     }
 
@@ -223,7 +227,7 @@ static tls_conn_t *tls_connect_family(const char *host, int port, bool verify_pe
             && r != MBEDTLS_ERR_SSL_CRYPTO_IN_PROGRESS
 #endif
             ) {
-            log_msg(LOG_ERROR, "TLS handshake failed to %s:%d (mbedtls=-0x%x)", host, port, -r);
+            LOG_RL(LOG_ERROR, log_rl_for(host), 60000, LT_NET, "TLS handshake failed to %s:%d (mbedtls=-0x%x)", host, port, -r);
             mbedtls_ssl_free(&c->ssl);
             close(fd);
             free(c);
@@ -232,7 +236,7 @@ static tls_conn_t *tls_connect_family(const char *host, int port, bool verify_pe
         int rem = (int)(deadline > now_ms() ? deadline - now_ms() : 0);
         if (rem <= 0 ||
             wait_fd_cancel(fd, (r == MBEDTLS_ERR_SSL_WANT_WRITE) ? POLLOUT : POLLIN, rem, cancel_fd) <= 0) {
-            log_msg(LOG_ERROR, "TLS handshake timeout/cancelled to %s:%d", host, port);
+            LOG_RL(LOG_ERROR, log_rl_for(host), 60000, LT_NET, "TLS handshake timeout/cancelled to %s:%d", host, port);
             mbedtls_ssl_free(&c->ssl);
             close(fd);
             free(c);
@@ -240,6 +244,12 @@ static tls_conn_t *tls_connect_family(const char *host, int port, bool verify_pe
         }
     }
 
+    {
+        uint64_t t_end = now_ms();
+        LOGD(LT_NET, "TLS connected %s:%d in %llu ms (dns %llu, tcp %llu, handshake %llu)", host, port,
+             (unsigned long long)(t_end - t_start), (unsigned long long)(t_dns - t_start),
+             (unsigned long long)(t_tcp - t_dns), (unsigned long long)(t_end - t_tcp));
+    }
     return c;
 }
 

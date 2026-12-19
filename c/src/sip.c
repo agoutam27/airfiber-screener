@@ -68,6 +68,7 @@ struct sip_ctx {
     struct sockaddr_in peer_rtp;
     bool peer_rtp_valid;
     uint16_t rtp_seq;
+    sip_rtp_stats_t rtp_stats;
     uint32_t rtp_ts;
     uint32_t rtp_ssrc;
     amr_codec_t *amr;
@@ -249,10 +250,11 @@ static void extract_angle_uri(const char *hdr_val, char *out, size_t cap) {
     }
 }
 
-/* Log a SIP message header block line by line (-v only). Credentials in
+/* Log a SIP message header block line by line (LOG_TOPICS=wire / -vv only; the headers
+ * contain phone numbers). Credentials in
  * Authorization / Proxy-Authorization headers are redacted. */
 static void sip_trace(const char *dir, const char *msg, size_t len) {
-    if (!log_would_log(LOG_DEBUG)) return;
+    if (!log_wanted(LOG_DEBUG, LT_WIRE)) return;
     const char *end = msg + len;
     const char *p = msg;
     while (p < end) {
@@ -263,9 +265,9 @@ static void sip_trace(const char *dir, const char *msg, size_t len) {
         if (n == 0) break; /* end of headers */
         if ((n >= 14 && strncasecmp(p, "Authorization:", 14) == 0) ||
             (n >= 20 && strncasecmp(p, "Proxy-Authorization:", 20) == 0)) {
-            log_msg(LOG_DEBUG, "SIP %s %.*s <redacted>", dir, (int)(strchr(p, ':') - p + 1), p);
+            LOGD(LT_WIRE, "SIP %s %.*s <redacted>", dir, (int)(strchr(p, ':') - p + 1), p);
         } else {
-            log_msg(LOG_DEBUG, "SIP %s %.*s", dir, (int)n, p);
+            LOGD(LT_WIRE, "SIP %s %.*s", dir, (int)n, p);
         }
         p = next;
     }
@@ -365,6 +367,7 @@ static bool open_rtp_socket(sip_ctx_t *ctx) {
     ctx->rtp_fd = fd;
     ctx->rtp_port = ntohs(sin.sin_port);
     ctx->rtp_seq = 1;
+    memset(&ctx->rtp_stats, 0, sizeof(ctx->rtp_stats));
     ctx->rtp_ts = 160;
     uint32_t s = fast_rand32();
     ctx->rtp_ssrc = s ? s : 0x12345678U;
@@ -590,8 +593,9 @@ static void send_200_invite(sip_ctx_t *ctx) {
     if (ctx->session_expires_sec >= 30) {
         ctx->session_refresh_ms = now_ms() + (uint64_t)(ctx->session_expires_sec / 2) * 1000ULL;
     }
-    log_msg(LOG_INFO, "SIP answered 200 OK (caller=%s codec=%s pt=%d)",
-            ctx->call.caller,
+    char who[64];
+    LOGD(LT_SIP, "SIP answered 200 OK (caller=%s codec=%s pt=%d)",
+            log_number(ctx->call.caller, who, sizeof(who)),
             ctx->call.codec == SIP_CODEC_AMR ? "AMR" :
             (ctx->call.codec == SIP_CODEC_PCMU ? "PCMU" : "PCMA"),
             ctx->call.rtp_pt);
@@ -661,7 +665,7 @@ static sip_event_type_t handle_sip_message(sip_ctx_t *ctx, const char *hdrs, con
         if (str_casestr(cseq, "REGISTER")) {
             if (code == 200) {
                 if (!ctx->registered) {
-                    log_msg(LOG_INFO, "SIP REGISTERED (200 OK). Ready for incoming calls.");
+                    LOGI(LT_SIP, "SIP REGISTERED (200 OK). Ready for incoming calls.");
                 }
                 ctx->registered = true;
                 ctx->auth_attempts = 0;
@@ -673,7 +677,7 @@ static sip_event_type_t handle_sip_message(sip_ctx_t *ctx, const char *hdrs, con
                 return SIP_EV_REGISTERED;
             } else if (code == 401 || code == 407) {
                 if (ctx->auth_attempts >= 3) {
-                    log_msg(LOG_ERROR, "SIP REGISTER auth rejected %d times; backing off 30s", ctx->auth_attempts);
+                    LOGE(LT_SIP, "SIP REGISTER auth rejected %d times; backing off 30s", ctx->auth_attempts);
                     ctx->registered = false;
                     ctx->next_register_ms = now_ms() + 30000ULL;
                     return SIP_EV_ERROR;
@@ -683,7 +687,7 @@ static sip_event_type_t handle_sip_message(sip_ctx_t *ctx, const char *hdrs, con
                 char auth_chal[512] = {0};
                 const char *hdr_name = (code == 401) ? "WWW-Authenticate" : "Proxy-Authenticate";
                 if (!extract_header(hdrs, hdr_name, auth_chal, sizeof(auth_chal))) {
-                    log_msg(LOG_ERROR, "SIP %d without auth challenge", code);
+                    LOGE(LT_SIP, "SIP %d without auth challenge", code);
                     return SIP_EV_ERROR;
                 }
                 char realm[128], nonce[128], qop[64], opaque[128];
@@ -721,7 +725,7 @@ static sip_event_type_t handle_sip_message(sip_ctx_t *ctx, const char *hdrs, con
                 }
                 send_register(ctx, auth_hdr);
             } else if (code >= 400) {
-                log_msg(LOG_ERROR, "SIP REGISTER failed: %s", first);
+                LOGE(LT_SIP, "SIP REGISTER failed: %s", first);
                 ctx->registered = false;
                 ctx->next_register_ms = now_ms() + 30000ULL;
                 return SIP_EV_ERROR;
@@ -747,7 +751,7 @@ static sip_event_type_t handle_sip_message(sip_ctx_t *ctx, const char *hdrs, con
         }
         if (ctx->call_state == CALL_ACTIVE && strcmp(call_id, ctx->call.sip_call_id) == 0) {
             /* Mid-call re-INVITE: re-parse SDP if present and echo updated SDP */
-            log_msg(LOG_INFO, "SIP re-INVITE received; answering 200 OK");
+            LOGD(LT_SIP, "SIP re-INVITE received; answering 200 OK");
             if (body && *body) {
                 parse_offer_sdp(ctx, body, &ctx->call);
                 if (ctx->amr && ctx->call.codec == SIP_CODEC_AMR) {
@@ -786,7 +790,9 @@ static sip_event_type_t handle_sip_message(sip_ctx_t *ctx, const char *hdrs, con
         if (!open_rtp_socket(ctx) || !parse_offer_sdp(ctx, body ? body : "", &ctx->call)) {
             close_call_media(ctx);
             send_simple_response(ctx, 488, "Not Acceptable Here", vias, from, err_to, call_id, cseq, NULL);
-            log_msg(LOG_WARN, "Rejected INVITE from %s: no supported codec/SDP", ctx->call.caller);
+            char who[64];
+            LOGW(LT_SIP, "Rejected INVITE from %s: no supported codec/SDP",
+                 log_number(ctx->call.caller, who, sizeof(who)));
             return SIP_EV_NONE;
         }
         if (ctx->call.codec == SIP_CODEC_AMR) {
@@ -823,8 +829,9 @@ static sip_event_type_t handle_sip_message(sip_ctx_t *ctx, const char *hdrs, con
         ctx->local_cseq = 100;
 
         send_simple_response(ctx, 100, "Trying", ctx->inv_via, ctx->inv_from, to, call_id, cseq, NULL);
-        log_msg(LOG_INFO, "Incoming INVITE from %s (codec=%s)",
-                ctx->call.caller,
+        char who[64];
+        LOGI(LT_SIP, "Incoming INVITE from %s (codec=%s)",
+                log_number(ctx->call.caller, who, sizeof(who)),
                 ctx->call.codec == SIP_CODEC_AMR ? "AMR" :
                 (ctx->call.codec == SIP_CODEC_PCMU ? "PCMU" : "PCMA"));
 
@@ -863,7 +870,7 @@ static sip_event_type_t handle_sip_message(sip_ctx_t *ctx, const char *hdrs, con
     if (strncmp(first, "BYE ", 4) == 0) {
         send_simple_response(ctx, 200, "OK", vias, from, to, call_id, cseq, NULL);
         if (ctx->call_state != CALL_IDLE && strcmp(call_id, ctx->call.sip_call_id) == 0) {
-            log_msg(LOG_INFO, "Remote party hung up (BYE)");
+            LOGD(LT_SIP, "Remote party hung up (BYE)");
             close_call_media(ctx);
             return SIP_EV_CALL_ENDED;
         }
@@ -984,7 +991,7 @@ sip_event_type_t sip_poll(sip_ctx_t *ctx) {
         send_register(ctx, NULL);
     } else if (now >= ctx->next_keepalive_ms) {
         if (!sip_send_msg(ctx, "\r\n\r\n", 4)) {
-            log_msg(LOG_WARN, "SIP keepalive write failed; reconnecting");
+            { static log_rl_t rl; LOG_RL(LOG_WARN, &rl, 60000, LT_SIP, "SIP keepalive write failed; reconnecting"); }
             tls_close(ctx->tls);
             ctx->tls = NULL;
             ctx->registered = false;
@@ -1009,7 +1016,7 @@ sip_event_type_t sip_poll(sip_ctx_t *ctx) {
         int n = tls_read(ctx->tls, tmp, sizeof(tmp), &eof);
         if (n > 0) {
             if (ctx->rx.len + (size_t)n > SIP_MAX_RX || !strbuf_append(&ctx->rx, tmp, (size_t)n)) {
-                log_msg(LOG_WARN, "SIP RX buffer exceeded 64 KB; resetting connection");
+                LOGW(LT_SIP, "SIP RX buffer exceeded 64 KB; resetting connection");
                 tls_close(ctx->tls);
                 ctx->tls = NULL;
                 ctx->registered = false;
@@ -1024,7 +1031,7 @@ sip_event_type_t sip_poll(sip_ctx_t *ctx) {
             continue;
         }
         if (eof || n < 0) {
-            log_msg(LOG_WARN, "SIP TLS connection closed; reconnecting");
+            { static log_rl_t rl; LOG_RL(LOG_WARN, &rl, 60000, LT_SIP, "SIP TLS connection closed; reconnecting"); }
             tls_close(ctx->tls);
             ctx->tls = NULL;
             ctx->registered = false;
@@ -1107,6 +1114,28 @@ sip_event_type_t sip_poll(sip_ctx_t *ctx) {
     return best_ev;
 }
 
+void sip_rtp_note_seq(sip_rtp_stats_t *st, uint16_t seq) {
+    st->rx++;
+    if (!st->seen) {
+        st->seen = true;
+        st->last_seq = seq;
+        return;
+    }
+    uint16_t delta = (uint16_t)(seq - st->last_seq);
+    if (delta == 0) {            /* duplicate */
+        st->rx--;
+    } else if (delta < 0x8000) { /* forward: delta-1 packets skipped */
+        st->lost += (uint32_t)(delta - 1);
+        st->last_seq = seq;
+    } else if (st->lost > 0) {   /* a late packet we had counted as lost */
+        st->lost--;
+    }
+}
+
+void sip_get_rtp_stats(const sip_ctx_t *ctx, sip_rtp_stats_t *out) {
+    if (out) *out = ctx ? ctx->rtp_stats : (sip_rtp_stats_t){0};
+}
+
 int sip_recv_rtp_pcm(sip_ctx_t *ctx, int16_t *pcm_out, size_t max_samples) {
     if (!ctx || ctx->rtp_fd < 0 || ctx->call_state != CALL_ACTIVE || !pcm_out || max_samples < 160) {
         return 0;
@@ -1146,6 +1175,7 @@ int sip_recv_rtp_pcm(sip_ctx_t *ctx, int16_t *pcm_out, size_t max_samples) {
     } else {
         return 0;
     }
+    sip_rtp_note_seq(&ctx->rtp_stats, (uint16_t)((pkt[2] << 8) | pkt[3]));
 
     if (ctx->call.codec == SIP_CODEC_PCMU) {
         size_t samples = plen > max_samples ? max_samples : plen;
@@ -1197,6 +1227,7 @@ bool sip_send_rtp_pcm(sip_ctx_t *ctx, const int16_t pcm160[160]) {
 
     ctx->rtp_seq++;
     ctx->rtp_ts += 160;
+    ctx->rtp_stats.tx++;
     ssize_t sent = sendto(ctx->rtp_fd, pkt, 12 + plen, 0,
                           (struct sockaddr *)&ctx->peer_rtp, sizeof(ctx->peer_rtp));
     return sent == (ssize_t)(12 + plen);

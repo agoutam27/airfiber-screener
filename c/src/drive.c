@@ -123,10 +123,10 @@ bool drive_upload_call(const screener_config_t *cfg,
     strbuf_free(&logs_json);
 
     if (status >= 200 && status < 300) {
-        log_msg(LOG_INFO, "Uploaded call %s to Drive webhook", call_id);
+        LOGD(LT_NET, "Uploaded call %s to Drive webhook", call_id);
         return true;
     }
-    log_msg(LOG_WARN, "Drive webhook upload failed (http=%d)", status);
+    LOGW(LT_NET, "Drive webhook upload failed (http=%d)", status);
     return false;
 }
 

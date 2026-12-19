@@ -3,7 +3,9 @@
 #include "config.h"
 #include "http.h"
 #include "json.h"
+#include "log.h"
 #include "sip.h"
+#include "stats.h"
 #include "util.h"
 #include "ws.h"
 
@@ -12,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static void test_md5_and_digest(void) {
     char hex[33];
@@ -275,6 +278,253 @@ static void test_config_and_prompt(void) {
     config_free(&cfg);
 }
 
+/* ---- logging ---- */
+
+static void take_output(FILE *f, char *buf, size_t cap) {
+    fflush(f);
+    rewind(f);
+    size_t n = fread(buf, 1, cap - 1, f);
+    buf[n] = '\0';
+    rewind(f);
+    if (ftruncate(fileno(f), 0) != 0) abort();
+}
+
+static void test_log_parsing(void) {
+    log_level_t l;
+    uint32_t m = 7;
+    assert(log_parse_level("DEBUG", &l) && l == LOG_DEBUG);
+    assert(log_parse_level("  warn ", &l) && l == LOG_WARN);
+    assert(log_parse_level("error", &l) && l == LOG_ERROR);
+    assert(!log_parse_level("verbose", &l));
+    assert(!log_parse_level("", &l));
+    assert(!log_parse_level("info debug", &l));
+
+    assert(log_parse_topics("all", &m) && m == LOG_TOPICS_ALL);
+    assert(!(LOG_TOPICS_ALL & LOG_BIT(LT_PII)) && !(LOG_TOPICS_ALL & LOG_BIT(LT_WIRE)));
+    assert(log_parse_topics("AI, perf", &m) && m == (LOG_BIT(LT_AI) | LOG_BIT(LT_PERF)));
+    assert(log_parse_topics("all,wire", &m) && (m & LOG_BIT(LT_WIRE)) && (m & LOG_BIT(LT_SIP)));
+    assert(log_parse_topics("none", &m) && m == 0);
+    m = 7;
+    assert(!log_parse_topics("ai,bogus", &m) && m == 7);
+    assert(!log_parse_topics("", &m) && m == 7);
+    assert(!log_parse_topics("averyveryverylongtopicname", &m));
+}
+
+static void test_log_rate_limit(void) {
+    log_rl_t rl = {0};
+    uint32_t sup = 99;
+    assert(log_rl_allow(&rl, 1000, 500, &sup) && sup == 0);
+    assert(!log_rl_allow(&rl, 1200, 500, &sup));
+    assert(!log_rl_allow(&rl, 1400, 500, &sup));
+    assert(log_rl_allow(&rl, 1500, 500, &sup) && sup == 2);
+    assert(!log_rl_allow(&rl, 1600, 500, &sup));
+    assert(log_rl_allow(&rl, 2100, 500, &sup) && sup == 1);
+    assert(log_rl_for("api.telegram.org") == log_rl_for("api.telegram.org"));
+}
+
+static void test_log_levels_topics_scrub_recorder(void) {
+    char out[4096];
+    FILE *f = tmpfile();
+    assert(f);
+    log_set_sink(f);
+    log_enable_ring(true);
+    log_configure(LOG_INFO, LOG_TOPICS_ALL);
+    log_add_secret("sk-1234567890abcdef");
+    log_add_secret("short"); /* too short: ignored */
+
+    /* console: INFO and up; DEBUG only in the recorder */
+    LOGI(LT_CALL, "key=%s end", "sk-1234567890abcdef");
+    LOGD(LT_AI, "debug-ai quiet");
+    LOGD(LT_WIRE, "wire-line");
+    LOGW(LT_SIP, "this is short");
+    take_output(f, out, sizeof(out));
+    assert(strstr(out, "I call: key=*** end"));
+    assert(!strstr(out, "sk-1234567890abcdef"));
+    assert(!strstr(out, "debug-ai"));
+    assert(strstr(out, "W sip: this is short"));
+    assert(out[0] == '[');
+
+    char tail[4096];
+    log_recorder_tail(tail, sizeof(tail));
+    assert(strstr(tail, "debug-ai quiet"));           /* recorder keeps DEBUG */
+    assert(!strstr(tail, "wire-line"));               /* ...but never the opt-in topics */
+    assert(!strstr(tail, "sk-1234567890abcdef"));
+
+    /* mark: only lines after it */
+    log_recorder_mark();
+    LOGI(LT_CALL, "after-mark");
+    take_output(f, out, sizeof(out));
+    log_recorder_tail(tail, sizeof(tail));
+    assert(strstr(tail, "after-mark") && !strstr(tail, "debug-ai quiet"));
+
+    /* quiet console still records */
+    log_configure(LOG_WARN, LOG_TOPICS_ALL);
+    LOGI(LT_CALL, "info-while-quiet");
+    take_output(f, out, sizeof(out));
+    assert(out[0] == '\0');
+    log_recorder_tail(tail, sizeof(tail));
+    assert(strstr(tail, "info-while-quiet"));
+
+    /* debug level: only the chosen topics reach the console */
+    log_configure(LOG_DEBUG, LOG_BIT(LT_AI));
+    LOGD(LT_SIP, "sip-debug");
+    LOGD(LT_AI, "ai-debug");
+    take_output(f, out, sizeof(out));
+    assert(strstr(out, "ai-debug") && !strstr(out, "sip-debug"));
+    log_configure(LOG_DEBUG, LOG_TOPICS_ALL | LOG_BIT(LT_WIRE));
+    LOGD(LT_WIRE, "wire-on");
+    take_output(f, out, sizeof(out));
+    assert(strstr(out, "wire-on"));
+
+    /* rate-limited line shows the suppressed count */
+    log_configure(LOG_INFO, LOG_TOPICS_ALL);
+    log_rl_t rl = {0};
+    for (int i = 0; i < 4; i++) LOG_RL(LOG_WARN, &rl, 3600000, LT_NET, "flappy");
+    take_output(f, out, sizeof(out));
+    assert(strstr(out, "flappy") && !strstr(out, "suppressed"));
+    rl.next_ms = 0; /* interval over */
+    LOG_RL(LOG_WARN, &rl, 3600000, LT_NET, "flappy");
+    take_output(f, out, sizeof(out));
+    assert(strstr(out, "flappy (+3 suppressed)"));
+
+    /* recorder dump prints markers when the console is not at DEBUG */
+    log_recorder_mark();
+    LOGD(LT_AI, "dump-me");
+    take_output(f, out, sizeof(out));
+    log_recorder_dump(2048);
+    take_output(f, out, sizeof(out));
+    assert(strstr(out, "--- recorder") && strstr(out, "dump-me") && strstr(out, "--- end recorder ---"));
+
+    /* wrap: far more than 32 KB written, tail still starts on a whole line */
+    log_recorder_mark();
+    for (int i = 0; i < 1500; i++) LOGI(LT_CALL, "filler line number %d padding padding padding", i);
+    take_output(f, out, sizeof(out));
+    char small[200];
+    size_t n = log_recorder_tail(small, sizeof(small));
+    assert(n > 0 && n < sizeof(small) && small[0] == '[' && small[n - 1] == '\n');
+    assert(strstr(small, "filler line number 1499"));
+    char *big = malloc(40000);
+    assert(big);
+    n = log_dump_ring(big, 40000);
+    assert(n > 20000 && n <= 32768 && big[0] == '[');
+    free(big);
+
+    log_set_sink(NULL);
+    fclose(f);
+    log_enable_ring(false);
+    log_configure(LOG_INFO, LOG_TOPICS_ALL);
+}
+
+static void test_mask_number(void) {
+    char o[32];
+    log_mask_number("+919876543210", o, sizeof(o));
+    assert(strcmp(o, "+*********210") == 0);
+    log_mask_number("anonymous", o, sizeof(o));
+    assert(strcmp(o, "anonymous") == 0);
+    log_mask_number("1234", o, sizeof(o));
+    assert(strcmp(o, "1234") == 0);
+    log_mask_number("", o, sizeof(o));
+    assert(o[0] == '\0');
+    log_mask_number("+919876543210", o, 4);
+    assert(strlen(o) == 3);
+
+    const char *num = "+919876543210";
+    char buf[32];
+    assert(strcmp(log_number(num, buf, sizeof(buf)), "+*********210") == 0);
+    log_configure(LOG_INFO, LOG_TOPICS_ALL | LOG_BIT(LT_PII));
+    assert(log_number(num, buf, sizeof(buf)) == num);
+    log_configure(LOG_INFO, LOG_TOPICS_ALL);
+}
+
+static void test_stats_summary(void) {
+    call_stats_t s;
+    stats_init(&s);
+    s.cpu_start_ms = 1000;
+    str_lcpy(s.end, "completed", sizeof(s.end));
+    str_lcpy(s.cat, "spam", sizeof(s.cat));
+    str_lcpy(s.from, "*******210", sizeof(s.from));
+    str_lcpy(s.codec, "PCMU", sizeof(s.codec));
+    str_lcpy(s.ai, "openai", sizeof(s.ai));
+    stats_note_conn(&s, 1840, true);
+    s.answer_lag_ms = 40;
+    stats_note_reply(&s, 2300);
+    stats_note_reply(&s, 1200);
+    stats_note_stall(&s, 410);
+    stats_note_stall(&s, 150);
+    s.rtp_rx = 2110; s.rtp_tx = 2115; s.rtp_lost = 4;
+    s.aimsg_n = 812; s.aimsg_max_ms = 35; s.aisend_max_ms = 12;
+    s.tg_calls = 4; s.tg_errors = 0; s.tg_max_ms = 900;
+    stats_finalize(&s, 42300, 1000 + 15651);
+    assert(s.cpu_pct == 37);
+
+    char line[512];
+    size_t n = stats_format_summary(&s, line, sizeof(line));
+    const char *want =
+        "CALL end=completed dur=42.3s cat=spam from=*******210 codec=PCMU ai=openai conn=1840ms@ring "
+        "answerlag=40ms first=2300ms replies=2 lat=1750/2300ms stall=2/410ms cpu=37% rtp=2110/2115/4 "
+        "aimsg=812/35ms aisend=12ms tg=4/0/900ms";
+    assert(strcmp(line, want) == 0 && n == strlen(want));
+
+    char tiny[20];
+    n = stats_format_summary(&s, tiny, sizeof(tiny));
+    assert(n == sizeof(tiny) - 1 && strlen(tiny) == n);
+
+    call_stats_t z;
+    stats_init(&z);
+    stats_finalize(&z, 500, 0);
+    stats_format_summary(&z, line, sizeof(line));
+    assert(strstr(line, "conn=- answerlag=- first=- replies=0 lat=- stall=0/0ms cpu=- "));
+
+    assert(!stats_is_flagged(&z, false));
+    assert(stats_is_flagged(&z, true));
+    call_stats_t f = z;
+    f.lat_max_ms = STATS_REPLY_WARN_MS + 1;
+    assert(stats_is_flagged(&f, false));
+    f = z; f.stall_max_ms = STATS_STALL_FLAG_MS + 1;
+    assert(stats_is_flagged(&f, false));
+    f = z; f.conn_ms = STATS_CONN_WARN_MS + 1;
+    assert(stats_is_flagged(&f, false));
+}
+
+static void test_rtp_sequence_tracking(void) {
+    sip_rtp_stats_t st = {0};
+    sip_rtp_note_seq(&st, 65534);
+    sip_rtp_note_seq(&st, 65535);
+    sip_rtp_note_seq(&st, 0); /* wraps cleanly */
+    sip_rtp_note_seq(&st, 1);
+    assert(st.rx == 4 && st.lost == 0);
+    sip_rtp_note_seq(&st, 4); /* 2 and 3 missing */
+    assert(st.rx == 5 && st.lost == 2);
+    sip_rtp_note_seq(&st, 3); /* 3 turns up late */
+    assert(st.rx == 6 && st.lost == 1);
+    sip_rtp_note_seq(&st, 4); /* duplicate */
+    assert(st.rx == 6 && st.lost == 1);
+}
+
+static void test_config_log_keys(void) {
+    char path[] = "/tmp/screener-test-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    const char *conf =
+        "PROVIDER=openai\n"
+        "OWNER_NAME=\n"           /* known key, empty value: not "unknown" */
+        "LOG_LEVEL=debug\n"
+        "LOG_TOPICS=ai,perf\n"
+        "FOO_BAR=secretvalue\n"
+        "PYTHON_ONLY=1\n";
+    assert(write(fd, conf, strlen(conf)) == (ssize_t)strlen(conf));
+    close(fd);
+
+    screener_config_t cfg;
+    config_load(&cfg, path);
+    assert(strcmp(cfg.log_level, "debug") == 0);
+    assert(strcmp(cfg.log_topics, "ai,perf") == 0);
+    assert(cfg.unknown_keys == 2);
+    assert(strcmp(cfg.first_unknown, "FOO_BAR") == 0);
+    config_free(&cfg);
+    unlink(path);
+}
+
 int main(void) {
     test_md5_and_digest();
     test_base64();
@@ -286,6 +536,13 @@ int main(void) {
     test_ws_frame_builder();
     test_config_and_prompt();
     test_utf8_and_protocol_builders();
+    test_log_parsing();
+    test_log_rate_limit();
+    test_log_levels_topics_scrub_recorder();
+    test_mask_number();
+    test_stats_summary();
+    test_rtp_sequence_tracking();
+    test_config_log_keys();
     printf("All native C unit tests passed.\n");
     return 0;
 }

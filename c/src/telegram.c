@@ -50,6 +50,9 @@ struct tg_bot {
     pthread_t poll_thr;
     bool send_started;
     bool poll_started;
+
+    /* requests made since the last tg_take_stats(); guarded by mu */
+    tg_stats_t stats;
 };
 
 static bool tg_api(tg_bot_t *bot, const char *method, const char *json_body,
@@ -57,23 +60,33 @@ static bool tg_api(tg_bot_t *bot, const char *method, const char *json_body,
     if (resp && resp_cap > 0) resp[0] = '\0';
     char url[256];
     snprintf(url, sizeof(url), "https://api.telegram.org/bot%s/%s", bot->token, method);
+    uint64_t t0 = now_ms();
     int status = http_post_json(url, NULL, json_body, strlen(json_body),
                                 resp, resp_cap, NULL, timeout_ms, false, cancel_fd);
-    if (status < 200 || status >= 300) {
-        if (status == 400 && strcmp(method, "editMessageText") == 0 &&
-            resp && strstr(resp, "message is not modified")) {
-            return true;
-        }
-        if (cancel_fd >= 0) {
-            pthread_mutex_lock(&bot->mu);
-            bool stopping = bot->stopping;
-            pthread_mutex_unlock(&bot->mu);
-            if (stopping) return false;
-        }
-        log_msg(LOG_WARN, "Telegram %s failed (http=%d)", method, status);
-        return false;
+    uint32_t took = (uint32_t)(now_ms() - t0);
+    bool ok = (status >= 200 && status < 300) ||
+              (status == 400 && strcmp(method, "editMessageText") == 0 && resp &&
+               strstr(resp, "message is not modified"));
+    /* getUpdates is a ~45 s long poll; its duration says nothing about CPU load or latency. */
+    if (strcmp(method, "getUpdates") != 0) {
+        LOGD(LT_TG, "Telegram %s took %u ms (http=%d)", method, took, status);
+        pthread_mutex_lock(&bot->mu);
+        bot->stats.calls++;
+        if (!ok) bot->stats.errors++;
+        if (took > bot->stats.max_ms) bot->stats.max_ms = took;
+        pthread_mutex_unlock(&bot->mu);
     }
-    return true;
+    if (ok) return true;
+    if (cancel_fd >= 0) {
+        pthread_mutex_lock(&bot->mu);
+        bool stopping = bot->stopping;
+        pthread_mutex_unlock(&bot->mu);
+        if (stopping) return false;
+    }
+    /* Offline, every retry would log this; once a minute is plenty. */
+    static log_rl_t rl_fail;
+    LOG_RL(LOG_WARN, &rl_fail, 60000, LT_TG, "Telegram %s failed (http=%d)", method, status);
+    return false;
 }
 
 static void append_card_text(strbuf_t *sb, const char *caller, const char *transcript) {
@@ -202,6 +215,14 @@ static void *send_worker(void *arg) {
     return NULL;
 }
 
+void tg_take_stats(tg_bot_t *bot, tg_stats_t *out) {
+    if (!bot || !out) return;
+    pthread_mutex_lock(&bot->mu);
+    *out = bot->stats;
+    memset(&bot->stats, 0, sizeof(bot->stats));
+    pthread_mutex_unlock(&bot->mu);
+}
+
 static void wait_backoff(tg_bot_t *bot, int ms) {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
@@ -251,7 +272,7 @@ static bool process_updates(tg_bot_t *bot, const char *resp, long long *offset) 
     if (!doc) {
         long long uid;
         if (scan_update_id(resp, &uid) && uid + 1 > *offset) {
-            log_msg(LOG_WARN, "Telegram getUpdates: skipping unparseable update %lld", uid);
+            LOGW(LT_TG, "Telegram getUpdates: skipping unparseable update %lld", uid);
             *offset = uid + 1;
         }
         return false;

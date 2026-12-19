@@ -3,6 +3,7 @@
 #include "config.h"
 #include "drive.h"
 #include "sip.h"
+#include "stats.h"
 #include "telegram.h"
 #include "tls.h"
 #include "util.h"
@@ -33,6 +34,10 @@ typedef struct {
     bool ai_done;
     bool ai_error;
     char end_reason[32];
+
+    call_stats_t st;
+    uint64_t last_voice_ms;   /* last time the caller was heard (while the AI was quiet) */
+    bool awaiting_reply;      /* caller spoke; waiting for the AI's first audio */
 } active_call_ctx_t;
 
 static active_call_ctx_t *call_ctx_create(bool with_rec) {
@@ -45,6 +50,7 @@ static active_call_ctx_t *call_ctx_create(bool with_rec) {
         return NULL;
     }
     strbuf_init(&c->transcript, 1024);
+    stats_init(&c->st);
     str_lcpy(c->end_reason, "caller_or_control_hangup", sizeof(c->end_reason));
     return c;
 }
@@ -59,6 +65,20 @@ static void call_ctx_destroy(active_call_ctx_t *c) {
 
 static void cb_audio(void *ud, const int16_t *pcm8k, size_t samples) {
     active_call_ctx_t *c = (active_call_ctx_t *)ud;
+    if (c->awaiting_reply) {
+        /* first audio since the caller stopped talking: this is the delay they feel */
+        uint64_t now = now_ms();
+        c->awaiting_reply = false;
+        if (now - c->last_voice_ms < 30000) {
+            uint32_t lat = (uint32_t)(now - c->last_voice_ms);
+            stats_note_reply(&c->st, lat);
+            LOGD(LT_AI, "Reply #%u started %u ms after the caller stopped talking", c->st.replies, lat);
+            if (lat > STATS_REPLY_WARN_MS) {
+                static log_rl_t rl;
+                LOG_RL(LOG_WARN, &rl, 10000, LT_PERF, "Slow reply: %u ms from caller silence to AI audio", lat);
+            }
+        }
+    }
     ringbuf_write(&c->tx_ring, pcm8k, samples * sizeof(int16_t));
 }
 
@@ -109,7 +129,7 @@ static void cb_turn_complete(void *ud) {
 
 static void cb_error(void *ud, const char *reason) {
     active_call_ctx_t *c = (active_call_ctx_t *)ud;
-    log_msg(LOG_ERROR, "AI session error: %s", reason ? reason : "unknown");
+    LOGE(LT_AI, "AI session error: %.200s", reason ? reason : "unknown");
     str_lcpy(c->end_reason, "error", sizeof(c->end_reason));
     c->ai_error = true;
     c->ai_done = true;
@@ -128,9 +148,71 @@ static ai_callbacks_t make_ai_cbs(void) {
     return cbs;
 }
 
+/* ai_connect blocks the event loop (DNS + TCP + TLS + provider setup), so time it. */
+static ai_client_t *timed_ai_connect(const screener_config_t *cfg, const ai_callbacks_t *cbs,
+                                     active_call_ctx_t *ctx, bool at_ring) {
+    uint64_t t0 = now_ms();
+    ai_client_t *ai = ai_connect(cfg, cbs, ctx);
+    uint32_t ms = (uint32_t)(now_ms() - t0);
+    LOGD(LT_AI, "AI connect (%s) %s in %u ms", at_ring ? "during ring" : "on answer", ai ? "ok" : "FAILED", ms);
+    if (ai) {
+        stats_note_conn(&ctx->st, ms, at_ring);
+        if (ms > STATS_CONN_WARN_MS) {
+            LOGW(LT_PERF, "AI connect took %u ms (the call loop waits for it)", ms);
+        }
+    }
+    return ai;
+}
+
+/* Send one batch of caller audio to the AI and remember the slowest send. */
+static void timed_ai_send(active_call_ctx_t *ctx, ai_client_t *ai, const int16_t *pcm, size_t n) {
+    uint64_t t0 = now_ms();
+    ai_send_audio(ai, pcm, n);
+    uint32_t ms = (uint32_t)(now_ms() - t0);
+    if (ms > ctx->st.aisend_max_ms) ctx->st.aisend_max_ms = ms;
+}
+
+static bool has_voice(const int16_t *pcm, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        int v = pcm[i];
+        if (v > STATS_VOICE_PEAK || v < -STATS_VOICE_PEAK) return true;
+    }
+    return false;
+}
+
+/* CLI flag beats environment/config file beats default. Bad values warn and fall back. */
+static void configure_logging(const screener_config_t *cfg, int verbosity) {
+    log_level_t level = LOG_INFO;
+    uint32_t topics = LOG_TOPICS_ALL;
+    bool bad_level = false, bad_topics = false;
+
+    if (cfg->log_level[0] && !log_parse_level(cfg->log_level, &level)) {
+        level = LOG_INFO;
+        bad_level = true;
+    }
+    if (cfg->log_topics[0] && !log_parse_topics(cfg->log_topics, &topics)) {
+        topics = LOG_TOPICS_ALL;
+        bad_topics = true;
+    }
+    if (verbosity < 0) level = LOG_WARN;
+    if (verbosity >= 1) level = LOG_DEBUG;
+    if (verbosity >= 2) topics |= LOG_BIT(LT_WIRE);
+    log_configure(level, topics);
+
+    if (bad_level) LOGW(LT_CALL, "LOG_LEVEL '%.16s' not recognised (use error, warn, info or debug); using info", cfg->log_level);
+    if (bad_topics) LOGW(LT_CALL, "LOG_TOPICS '%.40s' not recognised; using all", cfg->log_topics);
+    if (cfg->unknown_keys > 0) {
+        LOGI(LT_CALL, "Config: ignored %d unknown key%s (first: %s)", cfg->unknown_keys,
+             cfg->unknown_keys == 1 ? "" : "s", cfg->first_unknown);
+    }
+}
+
 static void print_usage(void) {
     fprintf(stderr,
-            "Usage: airfiber-screener [-c config_path] [-v] <doctor|echo|run>\n"
+            "Usage: airfiber-screener [-c config_path] [-q|-v|-vv] <doctor|echo|run>\n"
+            "  -q       quiet: warnings and errors only\n"
+            "  -v       verbose: DEBUG lines for every topic (see LOG_TOPICS)\n"
+            "  -vv      like -v plus raw SIP headers (they contain phone numbers)\n"
             "  doctor   Check config, TLS, AMR codec, and greeting WAV\n"
             "  echo     SIP answer + greeting + audio echo test (no AI/Telegram)\n"
             "  run      Full AI call screener (SIP + AI + Telegram + optional Drive)\n");
@@ -180,12 +262,13 @@ static int run_doctor(const screener_config_t *cfg, bool loaded) {
 static void handle_active_call(const screener_config_t *cfg, sip_ctx_t *sip,
                                tg_bot_t *bot, run_mode_t mode,
                                const int16_t *greeting, size_t greeting_samples,
-                               active_call_ctx_t *pre_ctx, ai_client_t *pre_ai) {
+                               active_call_ctx_t *pre_ctx, ai_client_t *pre_ai, int32_t answer_lag_ms) {
     const sip_call_info_t *info = sip_active_call(sip);
     char call_id[64];
     char caller[96];
     str_lcpy(call_id, info->call_id, sizeof(call_id));
     str_lcpy(caller, info->caller, sizeof(caller));
+    const sip_codec_t call_codec = info->codec;
 
     bool rec_want = (mode == MODE_RUN && cfg->drive_webhook_url[0] && cfg->drive_upload_audio);
     active_call_ctx_t *ctx = pre_ctx ? pre_ctx : call_ctx_create(rec_want);
@@ -201,14 +284,21 @@ static void handle_active_call(const screener_config_t *cfg, sip_ctx_t *sip,
     ulaw_rec_t rec;
     bool rec_on = rec_want && ulaw_rec_init(&rec, cfg->max_call_seconds);
 
+    if (!pre_ctx) log_recorder_mark();
+    if (answer_lag_ms >= 0) ctx->st.answer_lag_ms = answer_lag_ms;
+    if (bot) {
+        tg_stats_t discard;
+        tg_take_stats(bot, &discard); /* only count Telegram traffic from this call */
+    }
+
     if (mode == MODE_RUN && bot) tg_notify_start(bot, call_id, caller);
 
     ai_client_t *ai = pre_ai;
     if (mode == MODE_RUN && !ai) {
         ai_callbacks_t cbs = make_ai_cbs();
-        ai = ai_connect(cfg, &cbs, ctx);
+        ai = timed_ai_connect(cfg, &cbs, ctx, false);
         if (!ai) {
-            log_msg(LOG_ERROR, "Failed to connect AI provider (%s); hanging up", cfg->provider);
+            LOGE(LT_CALL, "Failed to connect AI provider (%s); hanging up", cfg->provider);
             str_lcpy(ctx->end_reason, "ai_connect_failed", sizeof(ctx->end_reason));
             sip_hangup(sip);
             goto finish;
@@ -237,17 +327,29 @@ static void handle_active_call(const screener_config_t *cfg, sip_ctx_t *sip,
     size_t ai_batch_len = 0;
     uint64_t last_ai_send_ms = now_ms();
 
+    uint64_t last_loop_ms = 0;
     while (!g_stop && sip_in_call(sip)) {
         uint64_t now = now_ms();
+        /* The loop polls for at most 20 ms, so a much longer gap means something blocked it. */
+        if (last_loop_ms && now - last_loop_ms > STATS_STALL_DEBUG_MS) {
+            uint32_t gap = (uint32_t)(now - last_loop_ms);
+            stats_note_stall(&ctx->st, gap);
+            LOGD(LT_PERF, "Event loop stalled %u ms", gap);
+            if (gap > STATS_STALL_WARN_MS) {
+                static log_rl_t rl;
+                LOG_RL(LOG_WARN, &rl, 10000, LT_PERF, "Event loop stalled %u ms (audio may glitch)", gap);
+            }
+        }
+        last_loop_ms = now;
         if (now >= deadline_ms) {
-            log_msg(LOG_INFO, "Call reached max duration (%ds); hanging up", cfg->max_call_seconds);
+            LOGD(LT_CALL, "Call reached max duration (%ds); hanging up", cfg->max_call_seconds);
             str_lcpy(ctx->end_reason, "hard_cap", sizeof(ctx->end_reason));
             sip_hangup(sip);
             break;
         }
 
         if (mode == MODE_RUN && bot && tg_take_hangup(bot, call_id)) {
-            log_msg(LOG_INFO, "Remote Hang Up requested via Telegram");
+            LOGD(LT_CALL, "Remote Hang Up requested via Telegram");
             str_lcpy(ctx->end_reason, "telegram_hangup", sizeof(ctx->end_reason));
             sip_hangup(sip);
             break;
@@ -305,6 +407,10 @@ static void handle_active_call(const screener_config_t *cfg, sip_ctx_t *sip,
                     if (mode == MODE_ECHO) {
                         ringbuf_write(&ctx->tx_ring, rx_buf, (size_t)n_samp * sizeof(int16_t));
                     } else if (ai) {
+                        if (ringbuf_avail(&ctx->tx_ring) == 0 && has_voice(rx_buf, (size_t)n_samp)) {
+                            ctx->last_voice_ms = now_ms();
+                            ctx->awaiting_reply = true;
+                        }
                         int off = 0;
                         while (off < n_samp) {
                             size_t space = 800 - ai_batch_len;
@@ -314,7 +420,7 @@ static void handle_active_call(const screener_config_t *cfg, sip_ctx_t *sip,
                             ai_batch_len += take;
                             off += (int)take;
                             if (ai_batch_len == 800) {
-                                ai_send_audio(ai, ai_batch, ai_batch_len);
+                                timed_ai_send(ctx, ai, ai_batch, ai_batch_len);
                                 ai_batch_len = 0;
                                 last_ai_send_ms = now_ms();
                             }
@@ -325,7 +431,7 @@ static void handle_active_call(const screener_config_t *cfg, sip_ctx_t *sip,
         }
 
         if (ai && ai_batch_len > 0 && now_ms() - last_ai_send_ms >= 100) {
-            ai_send_audio(ai, ai_batch, ai_batch_len);
+            timed_ai_send(ctx, ai, ai_batch, ai_batch_len);
             ai_batch_len = 0;
             last_ai_send_ms = now_ms();
         }
@@ -363,6 +469,24 @@ static void handle_active_call(const screener_config_t *cfg, sip_ctx_t *sip,
     }
 
 finish:
+    {
+        /* grab counters before the AI client and Telegram stats go away */
+        sip_rtp_stats_t rs;
+        sip_get_rtp_stats(sip, &rs);
+        ctx->st.rtp_rx = rs.rx;
+        ctx->st.rtp_tx = rs.tx;
+        ctx->st.rtp_lost = rs.lost;
+        const ai_stats_t *as = ai_get_stats(ai);
+        ctx->st.aimsg_n = as->msgs;
+        ctx->st.aimsg_max_ms = as->max_msg_ms;
+        if (bot) {
+            tg_stats_t ts;
+            tg_take_stats(bot, &ts);
+            ctx->st.tg_calls = ts.calls;
+            ctx->st.tg_errors = ts.errors;
+            ctx->st.tg_max_ms = ts.max_ms;
+        }
+    }
     if (ai) ai_close(ai);
     ringbuf_free(&ctx->tx_ring);
     ringbuf_free(&ctx->rx_rec_ring);
@@ -371,10 +495,28 @@ finish:
     const char *cat = ctx->cls.category[0] ? ctx->cls.category : "unclassified";
     const char *sum = ctx->cls.summary[0] ? ctx->cls.summary : "No summary captured.";
 
-    log_msg(LOG_INFO, "Call ended: caller=%s category=%s reason=%s duration=%llu.%01llus",
-            caller, cat, ctx->end_reason,
-            (unsigned long long)(dur_ms / 1000ULL),
-            (unsigned long long)((dur_ms % 1000ULL) / 100ULL));
+    {
+        /* one line that says how the call went; WARN + recorder dump when something looked off */
+        call_stats_t *st = &ctx->st;
+        str_lcpy(st->end, ctx->end_reason, sizeof(st->end));
+        str_lcpy(st->cat, cat, sizeof(st->cat));
+        log_mask_number(caller, st->from, sizeof(st->from));
+        if (log_topic_enabled(LT_PII)) str_lcpy(st->from, caller, sizeof(st->from));
+        str_lcpy(st->codec, call_codec == SIP_CODEC_AMR ? "AMR" : (call_codec == SIP_CODEC_PCMU ? "PCMU" : "PCMA"),
+                 sizeof(st->codec));
+        str_lcpy(st->ai, mode == MODE_RUN ? cfg->provider : "-", sizeof(st->ai));
+        stats_finalize(st, dur_ms, stats_cpu_ms());
+
+        char line[512];
+        stats_format_summary(st, line, sizeof(line));
+        bool abnormal = ctx->ai_error || strcmp(ctx->end_reason, "ai_connect_failed") == 0;
+        if (stats_is_flagged(st, abnormal)) {
+            LOGW(LT_CALL, "%s", line);
+            log_recorder_dump(4096);
+        } else {
+            LOGI(LT_CALL, "%s", line);
+        }
+    }
 
     if (mode == MODE_RUN && bot) {
         tg_notify_finish(bot, call_id, caller, cat, sum, ctx->classified ? &ctx->cls : NULL);
@@ -402,14 +544,20 @@ finish:
 
 int main(int argc, char **argv) {
     const char *cfg_path = NULL;
-    bool verbose = false;
+    int verbosity = 0; /* -1 = -q, 1 = -v, 2 = -vv */
     int idx = 1;
     while (idx < argc && argv[idx][0] == '-') {
         if (strcmp(argv[idx], "-c") == 0 && idx + 1 < argc) {
             cfg_path = argv[++idx];
             idx++;
         } else if (strcmp(argv[idx], "-v") == 0) {
-            verbose = true;
+            verbosity = 1;
+            idx++;
+        } else if (strcmp(argv[idx], "-vv") == 0) {
+            verbosity = 2;
+            idx++;
+        } else if (strcmp(argv[idx], "-q") == 0) {
+            verbosity = -1;
             idx++;
         } else {
             print_usage();
@@ -431,11 +579,11 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    if (verbose) log_set_level(LOG_DEBUG);
     tls_global_init();
 
     screener_config_t cfg;
     bool loaded = config_load(&cfg, cfg_path);
+    configure_logging(&cfg, verbosity);
     if (mode == MODE_DOCTOR) {
         int rc = run_doctor(&cfg, loaded);
         config_free(&cfg);
@@ -449,7 +597,13 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    log_enable_ring(cfg.drive_webhook_url[0] && cfg.drive_upload_logs);
+    /* The recorder is cheap (32 KB) and explains a bad call after the fact; keep it on. */
+    log_enable_ring(true);
+    log_add_secret(cfg.gemini_api_key);
+    log_add_secret(cfg.openai_api_key);
+    log_add_secret(cfg.telegram_token);
+    log_add_secret(cfg.sip_password);
+    log_add_secret(cfg.drive_webhook_url);
 
     char err[256] = {0};
     if (!config_validate(&cfg, mode, err, sizeof(err))) {
@@ -469,7 +623,7 @@ int main(int argc, char **argv) {
             tls_global_cleanup();
             return 1;
         }
-        log_msg(LOG_INFO, "Loaded greeting %s (%llu.%02llus @ 8kHz)", cfg.greeting,
+        LOGI(LT_CALL, "Loaded greeting %s (%llu.%02llus @ 8kHz)", cfg.greeting,
                 (unsigned long long)(greeting_samples / 8000ULL),
                 (unsigned long long)(((greeting_samples % 8000ULL) * 100ULL) / 8000ULL));
     }
@@ -487,14 +641,15 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (!sip_start(sip)) {
-        log_msg(LOG_WARN, "Initial SIP connect failed; will keep retrying every 5s");
+        LOGW(LT_CALL, "Initial SIP connect failed; will keep retrying every 5s");
     }
 
     tg_bot_t *bot = (mode == MODE_RUN) ? tg_start(cfg.telegram_token, cfg.telegram_chat_id) : NULL;
-    log_msg(LOG_INFO, "Started in %s mode. Waiting for SIP registration...", cmd);
+    LOGI(LT_CALL, "Started in %s mode. Waiting for SIP registration...", cmd);
 
     active_call_ctx_t *pre_ctx = NULL;
     ai_client_t *pre_ai = NULL;
+    uint64_t ring_start_ms = 0;
 
     while (!g_stop) {
         int sfd = sip_tls_fd(sip);
@@ -507,13 +662,17 @@ int main(int argc, char **argv) {
         }
 
         sip_event_type_t ev = sip_poll(sip);
+        if (ev == SIP_EV_INCOMING_RINGING) {
+            ring_start_ms = now_ms();
+            log_recorder_mark();
+        }
         if (ev == SIP_EV_INCOMING_RINGING && mode == MODE_RUN && !pre_ai) {
             bool rec_want = (cfg.drive_webhook_url[0] && cfg.drive_upload_audio);
             pre_ctx = call_ctx_create(rec_want);
             if (pre_ctx) {
                 ai_callbacks_t cbs = make_ai_cbs();
-                pre_ai = ai_connect(&cfg, &cbs, pre_ctx);
-                if (!pre_ai) log_msg(LOG_WARN, "AI pre-connect during ring failed; will retry on answer");
+                pre_ai = timed_ai_connect(&cfg, &cbs, pre_ctx, true);
+                if (!pre_ai) LOGW(LT_CALL, "AI pre-connect during ring failed; will retry on answer");
             }
         } else if (ev == SIP_EV_CALL_ENDED) {
             if (pre_ai) { ai_close(pre_ai); pre_ai = NULL; }
@@ -523,11 +682,18 @@ int main(int argc, char **argv) {
             ai_client_t *a = pre_ai;
             pre_ctx = NULL;
             pre_ai = NULL;
-            handle_active_call(&cfg, sip, bot, mode, greeting, greeting_samples, c, a);
+            /* How much later than SIP_ANSWER_DELAY we picked up: a blocked loop shows up here. */
+            int32_t lag = -1;
+            if (ring_start_ms) {
+                int64_t over = (int64_t)(now_ms() - ring_start_ms) - cfg.sip_answer_delay_ms;
+                lag = over > 0 ? (int32_t)over : 0;
+            }
+            handle_active_call(&cfg, sip, bot, mode, greeting, greeting_samples, c, a, lag);
+            ring_start_ms = 0;
         }
     }
 
-    log_msg(LOG_INFO, "Shutting down...");
+    LOGI(LT_CALL, "Shutting down...");
     if (pre_ai) ai_close(pre_ai);
     if (pre_ctx) call_ctx_destroy(pre_ctx);
     if (bot) tg_stop(bot);

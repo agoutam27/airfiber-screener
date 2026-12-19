@@ -32,11 +32,17 @@ typedef struct {
 
 typedef struct ai_client ai_client_t;
 
+typedef struct {
+    uint32_t msgs;        /* messages handled */
+    uint32_t max_msg_ms;  /* slowest parse + handle */
+} ai_stats_t;
+
 ai_client_t *ai_connect(const screener_config_t *cfg, const ai_callbacks_t *cbs, void *userdata);
 int ai_fd(const ai_client_t *ai);
 bool ai_has_pending(const ai_client_t *ai);
 bool ai_send_audio(ai_client_t *ai, const int16_t *pcm8k, size_t samples);
 bool ai_poll(ai_client_t *ai);
+const ai_stats_t *ai_get_stats(const ai_client_t *ai);
 void ai_close(ai_client_t *ai);
 
 /* Exposed for unit tests */

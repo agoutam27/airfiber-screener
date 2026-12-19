@@ -36,6 +36,13 @@ typedef struct {
     uint8_t amr_mode_mask;
 } sip_call_info_t;
 
+typedef struct {
+    uint32_t rx, tx;     /* RTP packets received / sent during the call */
+    uint32_t lost;       /* gaps in the received sequence numbers */
+    uint16_t last_seq;
+    bool seen;
+} sip_rtp_stats_t;
+
 typedef struct sip_ctx sip_ctx_t;
 
 sip_ctx_t *sip_create(const screener_config_t *cfg);
@@ -58,6 +65,11 @@ int sip_recv_rtp_pcm(sip_ctx_t *ctx, int16_t *pcm_out, size_t max_samples);
 
 /* Encode/send one 20 ms (160-sample) 8 kHz PCM16 frame to peer RTP. */
 bool sip_send_rtp_pcm(sip_ctx_t *ctx, const int16_t pcm160[160]);
+
+/* Packet counters of the current (or just finished) call. */
+void sip_get_rtp_stats(const sip_ctx_t *ctx, sip_rtp_stats_t *out);
+/* Exposed for unit testing: account for one received packet with this sequence number. */
+void sip_rtp_note_seq(sip_rtp_stats_t *st, uint16_t seq);
 
 /* Initiate local hangup (sends BYE if call active, or 486 if still ringing). */
 void sip_hangup(sip_ctx_t *ctx);

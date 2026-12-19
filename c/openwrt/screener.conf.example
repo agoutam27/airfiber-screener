@@ -42,3 +42,11 @@ MAX_CALL_SECONDS=180
 DRIVE_WEBHOOK_URL=
 DRIVE_UPLOAD_AUDIO=false
 DRIVE_UPLOAD_LOGS=false
+
+# --- Logging (optional; the defaults are fine for normal use) ---
+# How chatty: error, warn, info (default) or debug. Debug is for troubleshooting;
+# restart the service after changing it. See docs/TROUBLESHOOTING.md.
+#LOG_LEVEL=info
+# Only matters at debug. Pick areas: call,sip,rtp,ai,tg,net,perf (or "all").
+# Add "wire" for raw SIP headers or "pii" for unmasked numbers (both contain personal data).
+#LOG_TOPICS=all

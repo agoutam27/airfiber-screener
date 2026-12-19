@@ -12,6 +12,27 @@ static bool parse_bool_str(const char *v, bool *out) {
     return false;
 }
 
+/* Every key the C client understands. Also the list of keys read from the environment. */
+static const char *const config_keys[] = {
+    "PROVIDER", "OWNER_NAME", "OWNER_NAME_HI",
+    "GEMINI_API_KEY", "GEMINI_MODEL", "GEMINI_VOICE",
+    "OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_VOICE",
+    "TELEGRAM_TOKEN", "TELEGRAM_CHAT_ID",
+    "SIP_IDENTITY", "SIP_REGISTRAR", "SIP_PROXY", "SIP_USERNAME", "SIP_PASSWORD",
+    "SIP_REALM", "SIP_INSTANCE_ID", "SIP_USER_AGENT", "SIP_VERIFY_SERVER",
+    "SIP_CODEC", "SIP_ANSWER_DELAY", "GREETING", "GREETING_DELAY",
+    "PROMPT_FILE", "MAX_CALL_SECONDS",
+    "DRIVE_WEBHOOK_URL", "DRIVE_UPLOAD_AUDIO", "DRIVE_UPLOAD_LOGS",
+    "LOG_LEVEL", "LOG_TOPICS",
+};
+
+static bool is_known_key(const char *k) {
+    for (size_t i = 0; i < sizeof(config_keys) / sizeof(config_keys[0]); i++) {
+        if (strcmp(k, config_keys[i]) == 0) return true;
+    }
+    return false;
+}
+
 static void apply_kv(screener_config_t *cfg, const char *k, const char *v) {
     if (!k || !v) return;
     if (strcmp(k, "PROVIDER") == 0)               str_lcpy(cfg->provider, v, sizeof(cfg->provider));
@@ -43,6 +64,8 @@ static void apply_kv(screener_config_t *cfg, const char *k, const char *v) {
     else if (strcmp(k, "DRIVE_WEBHOOK_URL") == 0) str_lcpy(cfg->drive_webhook_url, v, sizeof(cfg->drive_webhook_url));
     else if (strcmp(k, "DRIVE_UPLOAD_AUDIO") == 0) { bool b; if (parse_bool_str(v, &b)) cfg->drive_upload_audio = b; }
     else if (strcmp(k, "DRIVE_UPLOAD_LOGS") == 0) { bool b; if (parse_bool_str(v, &b)) cfg->drive_upload_logs = b; }
+    else if (strcmp(k, "LOG_LEVEL") == 0)         str_lcpy(cfg->log_level, v, sizeof(cfg->log_level));
+    else if (strcmp(k, "LOG_TOPICS") == 0)        str_lcpy(cfg->log_topics, v, sizeof(cfg->log_topics));
 }
 
 void config_init_defaults(screener_config_t *cfg) {
@@ -148,6 +171,13 @@ static void parse_env_file(screener_config_t *cfg, const char *path) {
             v[vlen - 1] = '\0';
             v++;
         }
+        if (!is_known_key(k)) {
+            /* names only: values may be secrets. The .env is shared with the Python screener,
+             * so unknown keys are normal; they are just worth a single line. */
+            if (cfg->unknown_keys == 0) str_lcpy(cfg->first_unknown, k, sizeof(cfg->first_unknown));
+            cfg->unknown_keys++;
+            continue;
+        }
         apply_kv(cfg, k, v);
     }
     fclose(f);
@@ -169,20 +199,9 @@ bool config_load(screener_config_t *cfg, const char *path) {
             }
         }
     }
-    static const char *env_keys[] = {
-        "PROVIDER", "OWNER_NAME", "OWNER_NAME_HI",
-        "GEMINI_API_KEY", "GEMINI_MODEL", "GEMINI_VOICE",
-        "OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_VOICE",
-        "TELEGRAM_TOKEN", "TELEGRAM_CHAT_ID",
-        "SIP_IDENTITY", "SIP_REGISTRAR", "SIP_PROXY", "SIP_USERNAME", "SIP_PASSWORD",
-        "SIP_REALM", "SIP_INSTANCE_ID", "SIP_USER_AGENT", "SIP_VERIFY_SERVER",
-        "SIP_CODEC", "SIP_ANSWER_DELAY", "GREETING", "GREETING_DELAY",
-        "PROMPT_FILE", "MAX_CALL_SECONDS",
-        "DRIVE_WEBHOOK_URL", "DRIVE_UPLOAD_AUDIO", "DRIVE_UPLOAD_LOGS",
-    };
-    for (size_t i = 0; i < sizeof(env_keys) / sizeof(env_keys[0]); i++) {
-        const char *ev = getenv(env_keys[i]);
-        if (ev) apply_kv(cfg, env_keys[i], ev);
+    for (size_t i = 0; i < sizeof(config_keys) / sizeof(config_keys[0]); i++) {
+        const char *ev = getenv(config_keys[i]);
+        if (ev) apply_kv(cfg, config_keys[i], ev);
     }
     return load_prompt_file(cfg);
 }

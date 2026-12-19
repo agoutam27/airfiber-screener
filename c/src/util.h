@@ -5,18 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef enum {
-    LOG_ERROR = 0,
-    LOG_WARN = 1,
-    LOG_INFO = 2,
-    LOG_DEBUG = 3,
-} log_level_t;
-
-void log_set_level(log_level_t level);
-bool log_would_log(log_level_t level); /* lets callers skip building expensive debug output */
-void log_enable_ring(bool enable);
-void log_msg(log_level_t level, const char *fmt, ...);
-size_t log_dump_ring(char *out, size_t cap);
+#include "log.h"
 
 uint64_t now_ms(void);
 void sleep_ms(int ms);

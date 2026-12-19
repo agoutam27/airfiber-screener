@@ -1,6 +1,7 @@
 #include "ai.h"
 #include "audio.h"
 #include "json.h"
+#include "stats.h"
 #include "ws.h"
 
 #include <poll.h>
@@ -19,6 +20,8 @@ struct ai_client {
     size_t scratch_cap;
     uint8_t gem_rem[6];
     size_t gem_rem_len;
+
+    ai_stats_t stats;
 };
 
 static void append_tools_json(strbuf_t *sb, bool openai_format) {
@@ -187,7 +190,7 @@ ai_client_t *ai_connect(const screener_config_t *cfg, const ai_callbacks_t *cbs,
             if (t && strcmp(t, "error") == 0) {
                 const jval_t *err = json_get(doc, "error");
                 const char *emsg = json_get_str(err, "message");
-                log_msg(LOG_ERROR, "OpenAI rejected session: %s", emsg ? emsg : "unknown");
+                LOGE(LT_AI, "OpenAI rejected session: %.200s", emsg ? emsg : "unknown");
                 json_free(doc);
                 break;
             }
@@ -196,7 +199,7 @@ ai_client_t *ai_connect(const screener_config_t *cfg, const ai_callbacks_t *cbs,
             const jval_t *err = json_get(doc, "error");
             if (err != NULL) {
                 const char *emsg = json_get_str(err, "message");
-                log_msg(LOG_ERROR, "Gemini rejected setup: %s", emsg ? emsg : "unknown");
+                LOGE(LT_AI, "Gemini rejected setup: %.200s", emsg ? emsg : "unknown");
                 json_free(doc);
                 break;
             }
@@ -327,6 +330,7 @@ static void handle_openai_msg(ai_client_t *ai, const jval_t *doc) {
         if (ai->cbs.on_interrupted) ai->cbs.on_interrupted(ai->ud);
     } else if (strcmp(kind, "conversation.item.input_audio_transcription.completed") == 0) {
         const char *t = json_get_str(doc, "transcript");
+        if (t && *t) LOGD(LT_AI, "AI event: caller transcript");
         if (t && *t && ai->cbs.on_transcript) ai->cbs.on_transcript(ai->ud, "caller", t);
     } else if (strcmp(kind, "response.output_audio_transcript.done") == 0 ||
                strcmp(kind, "response.audio_transcript.done") == 0) {
@@ -395,7 +399,7 @@ static void handle_gemini_msg(ai_client_t *ai, const jval_t *doc) {
                         }
                         ai->gem_rem_len = nbytes - usable;
                         if (ai->gem_rem_len > 0) memcpy(ai->gem_rem, raw + usable, ai->gem_rem_len);
-                        if (n8 > 0) ai->cbs.on_audio(ai->ud, pcm8, n8);
+                        if (n8 > 0) { ai->cbs.on_audio(ai->ud, pcm8, n8); }
                     }
                 }
             }
@@ -403,6 +407,7 @@ static void handle_gemini_msg(ai_client_t *ai, const jval_t *doc) {
 
         const jval_t *in_t = json_get(sc, "inputTranscription");
         const char *txt = json_get_str(in_t, "text");
+        if (txt && *txt) LOGD(LT_AI, "AI event: caller transcript");
         if (txt && *txt && ai->cbs.on_transcript) ai->cbs.on_transcript(ai->ud, "caller", txt);
 
         const jval_t *out_t = json_get(sc, "outputTranscription");
@@ -440,16 +445,28 @@ bool ai_poll(ai_client_t *ai) {
         }
         if (r == 0) break;
         if (op == WS_OP_TEXT || op == WS_OP_BINARY) {
+            uint64_t t0 = now_ms();
             jval_t *doc = json_parse(msg, len);
             if (doc) {
                 if (ai->is_openai) handle_openai_msg(ai, doc);
                 else handle_gemini_msg(ai, doc);
                 json_free(doc);
             }
+            uint32_t took = (uint32_t)(now_ms() - t0);
+            ai->stats.msgs++;
+            if (took > ai->stats.max_msg_ms) ai->stats.max_msg_ms = took;
+            if (took > STATS_AIMSG_DEBUG_MS) {
+                LOGD(LT_PERF, "Slow AI message: %zu bytes took %u ms", len, took);
+            }
         }
         free(msg);
     }
     return true;
+}
+
+const ai_stats_t *ai_get_stats(const ai_client_t *ai) {
+    static const ai_stats_t zero;
+    return ai ? &ai->stats : &zero;
 }
 
 void ai_close(ai_client_t *ai) {

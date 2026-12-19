@@ -122,7 +122,7 @@ ws_conn_t *ws_connect(const char *wss_url, const char *extra_headers, int timeou
 
     uint8_t key_raw[16];
     if (!rand_bytes(key_raw, sizeof(key_raw))) {
-        log_msg(LOG_ERROR, "Failed to generate WebSocket key entropy");
+        LOGE(LT_NET, "Failed to generate WebSocket key entropy");
         tls_close(tls);
         return NULL;
     }
@@ -171,7 +171,7 @@ ws_conn_t *ws_connect(const char *wss_url, const char *extra_headers, int timeou
     if (!hdr_end) { tls_close(tls); return NULL; }
     *hdr_end = '\0';
     if (!verify_ws_handshake((char *)buf, key_b64)) {
-        log_msg(LOG_ERROR, "WebSocket handshake verification failed for %s", u.host);
+        LOGE(LT_NET, "WebSocket handshake verification failed for %s", u.host);
         tls_close(tls);
         return NULL;
     }
