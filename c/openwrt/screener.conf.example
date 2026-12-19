@@ -12,6 +12,12 @@ GEMINI_API_KEY=
 GEMINI_MODEL=gemini-live-1
 GEMINI_VOICE=en-in-csagent-1
 
+# Optional: switch to the other provider when PROVIDER turns us away (quota, key, limit).
+# Needs that provider's API key. Empty = off, and a refused call simply fails.
+FALLBACK_PROVIDER=
+# How long to stay on the fallback before trying PROVIDER again (default 180 = 3 hours).
+FALLBACK_RETRY_MINUTES=180
+
 # --- Telegram ---
 TELEGRAM_TOKEN=
 TELEGRAM_CHAT_ID=
@@ -33,6 +39,10 @@ SIP_ANSWER_DELAY=2.0
 # --- Greeting & Prompt ---
 # Optional 8 kHz or 16 kHz mono PCM16 WAV (leave empty to skip greeting audio).
 GREETING=/etc/airfiber-screener/greeting.wav
+# Optional: a greeting recorded in each provider's voice. Whichever provider takes the call
+# plays its own, so the greeting and the AI sound alike. Empty = use GREETING.
+GREETING_GEMINI=
+GREETING_OPENAI=
 GREETING_DELAY=0.8
 PROMPT_FILE=/etc/airfiber-screener/screening.md
 MAX_CALL_SECONDS=180
@@ -40,6 +50,8 @@ MAX_CALL_SECONDS=180
 # --- Optional Google Drive Post-Call Upload (via Apps Script webhook) ---
 # Keeps call audio in RAM (~1.4 MB max for 180s) only if DRIVE_UPLOAD_AUDIO=true.
 DRIVE_WEBHOOK_URL=
+# Shared secret, same value as the DRIVE_KEY script property (>= 16 chars, e.g. openssl rand -hex 24).
+DRIVE_KEY=
 DRIVE_UPLOAD_AUDIO=false
 DRIVE_UPLOAD_LOGS=false
 

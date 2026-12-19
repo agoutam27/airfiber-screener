@@ -37,7 +37,17 @@ typedef struct {
     uint32_t max_msg_ms;  /* slowest parse + handle */
 } ai_stats_t;
 
+typedef enum {
+    AI_FAIL_NONE = 0,
+    AI_FAIL_NETWORK,   /* no answer, timeout, 5xx: a bad moment, not the provider's decision */
+    AI_FAIL_REJECTED,  /* HTTP 4xx, an error in the setup reply, or closed on us: key, quota or model */
+} ai_fail_t;
+
 ai_client_t *ai_connect(const screener_config_t *cfg, const ai_callbacks_t *cbs, void *userdata);
+/* Connect to a specific provider ("gemini" or "openai"); see ai.c for budget_ms and why. */
+ai_client_t *ai_connect_as(const screener_config_t *cfg, const char *provider, const ai_callbacks_t *cbs,
+                           void *userdata, int budget_ms, ai_fail_t *why);
+const char *ai_provider_name(const ai_client_t *ai);
 int ai_fd(const ai_client_t *ai);
 bool ai_has_pending(const ai_client_t *ai);
 bool ai_send_audio(ai_client_t *ai, const int16_t *pcm8k, size_t samples);
@@ -47,5 +57,6 @@ void ai_close(ai_client_t *ai);
 
 /* Exposed for unit tests */
 bool ai_build_setup_json(const screener_config_t *cfg, strbuf_t *out);
+bool ai_build_setup_json_for(const screener_config_t *cfg, const char *provider, strbuf_t *out);
 
 #endif

@@ -2,6 +2,7 @@
 #include "audio.h"
 #include "config.h"
 #include "http.h"
+#include "failover.h"
 #include "health.h"
 #include "json.h"
 #include "log.h"
@@ -533,6 +534,144 @@ static void test_config_log_keys(void) {
     unlink(path);
 }
 
+/* ---- AI provider fallback ---- */
+
+static void test_failover_breaker(void) {
+    failover_t f;
+    failover_init(&f);
+    assert(failover_primary_ok(&f, 1000));
+    assert(!failover_clear(&f)); /* nothing to clear */
+
+    const uint64_t three_h = 3ULL * 3600 * 1000;
+    assert(failover_trip(&f, 1000, three_h));        /* first trip is news */
+    assert(!failover_primary_ok(&f, 1000 + three_h - 1));
+    assert(failover_primary_ok(&f, 1000 + three_h)); /* cool-down over: try the main provider again */
+
+    assert(!failover_trip(&f, 5000 + three_h, three_h)); /* a failed retry is not news, but restarts the wait */
+    assert(!failover_primary_ok(&f, 5000 + three_h + 1));
+    assert(failover_primary_ok(&f, 5000 + 2 * three_h));
+
+    assert(failover_clear(&f)); /* the main provider worked: "it's back" */
+    assert(failover_primary_ok(&f, 0));
+    assert(!failover_clear(&f));
+}
+
+static void test_failover_text_classifier(void) {
+    /* refusals: quota, billing, keys, permission, policy close */
+    assert(failover_is_rejection_text("You exceeded your current quota, please check your plan"));
+    assert(failover_is_rejection_text("closed during setup (code=1011 reason=Resource has been exhausted: RESOURCE_EXHAUSTED)"));
+    assert(failover_is_rejection_text("insufficient_quota"));
+    assert(failover_is_rejection_text("Incorrect API key provided"));
+    assert(failover_is_rejection_text("closed during setup (code=1008 reason=)"));
+    assert(failover_is_rejection_text("PERMISSION_DENIED"));
+    /* hiccups must not trip the 3 hour breaker */
+    assert(!failover_is_rejection_text("closed during setup (code=1011 reason=Internal error)"));
+    assert(!failover_is_rejection_text("closed during setup (code=1001 reason=going away)"));
+    assert(!failover_is_rejection_text("closed during setup (code=0 reason=)"));
+    assert(!failover_is_rejection_text("AI WebSocket closed"));
+    assert(!failover_is_rejection_text("Gemini requested reconnection"));
+    assert(!failover_is_rejection_text(""));
+    assert(!failover_is_rejection_text(NULL));
+}
+
+static void test_config_drive_key_and_file_mode(void) {
+    char path[] = "/tmp/screener-dk-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    const char *conf =
+        "PROVIDER=gemini\nGEMINI_API_KEY=k\nTELEGRAM_TOKEN=t\nTELEGRAM_CHAT_ID=1\n"
+        "SIP_IDENTITY=sip:x@y\nSIP_REGISTRAR=sip:y\nSIP_USERNAME=u\nSIP_PASSWORD=p\n"
+        "DRIVE_WEBHOOK_URL=https://script.google.com/macros/s/x/exec\n";
+    assert(write(fd, conf, strlen(conf)) == (ssize_t)strlen(conf));
+    close(fd);
+
+    char err[200];
+    screener_config_t cfg;
+    chmod(path, 0644);
+    config_load(&cfg, path);
+    assert(cfg.loose_file_mode);
+    assert(!config_validate(&cfg, MODE_RUN, err, sizeof(err)) && strstr(err, "DRIVE_KEY"));
+    str_lcpy(cfg.drive_key, "short", sizeof(cfg.drive_key));
+    assert(!config_validate(&cfg, MODE_RUN, err, sizeof(err)) && strstr(err, "DRIVE_KEY"));
+    str_lcpy(cfg.drive_key, "0123456789abcdef", sizeof(cfg.drive_key));
+    assert(config_validate(&cfg, MODE_RUN, err, sizeof(err)));
+    config_free(&cfg);
+
+    chmod(path, 0600);
+    config_load(&cfg, path);
+    assert(!cfg.loose_file_mode);
+    config_free(&cfg);
+    unlink(path);
+}
+
+static void test_config_fallback_and_greetings(void) {
+    char path[] = "/tmp/screener-fb-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    const char *conf =
+        "PROVIDER=gemini\n"
+        "FALLBACK_PROVIDER=openai\n"
+        "FALLBACK_RETRY_MINUTES=90\n"
+        "GREETING=/a/default.wav\n"
+        "GREETING_OPENAI=/a/openai.wav\n";
+    assert(write(fd, conf, strlen(conf)) == (ssize_t)strlen(conf));
+    close(fd);
+
+    screener_config_t cfg;
+    config_load(&cfg, path);
+    assert(strcmp(cfg.fallback_provider, "openai") == 0);
+    assert(cfg.fallback_retry_min == 90);
+    assert(strcmp(cfg.greeting_openai, "/a/openai.wav") == 0);
+    assert(cfg.greeting_gemini[0] == '\0' && strcmp(cfg.greeting, "/a/default.wav") == 0);
+    assert(cfg.unknown_keys == 0);
+
+    char err[160];
+    screener_config_t d;
+    config_init_defaults(&d);
+    assert(d.fallback_provider[0] == '\0' && d.fallback_retry_min == 180); /* default: off, 3 hours */
+
+    str_lcpy(cfg.fallback_provider, "gemini", sizeof(cfg.fallback_provider)); /* same as PROVIDER */
+    assert(!config_validate(&cfg, MODE_DOCTOR, err, sizeof(err)) && strstr(err, "other provider"));
+    str_lcpy(cfg.fallback_provider, "claude", sizeof(cfg.fallback_provider));
+    assert(!config_validate(&cfg, MODE_DOCTOR, err, sizeof(err)) && strstr(err, "gemini, openai or empty"));
+    str_lcpy(cfg.fallback_provider, "openai", sizeof(cfg.fallback_provider));
+    cfg.fallback_retry_min = 0;
+    assert(!config_validate(&cfg, MODE_DOCTOR, err, sizeof(err)) && strstr(err, "FALLBACK_RETRY_MINUTES"));
+    cfg.fallback_retry_min = 180;
+    assert(config_validate(&cfg, MODE_DOCTOR, err, sizeof(err)));
+
+    /* a run needs the fallback's key too */
+    str_lcpy(cfg.sip_identity, "i", sizeof(cfg.sip_identity));
+    str_lcpy(cfg.sip_registrar, "r", sizeof(cfg.sip_registrar));
+    str_lcpy(cfg.sip_username, "u", sizeof(cfg.sip_username));
+    str_lcpy(cfg.sip_password, "p", sizeof(cfg.sip_password));
+    str_lcpy(cfg.gemini_api_key, "gk", sizeof(cfg.gemini_api_key));
+    str_lcpy(cfg.telegram_token, "t", sizeof(cfg.telegram_token));
+    cfg.telegram_chat_id = 1;
+    assert(!config_validate(&cfg, MODE_RUN, err, sizeof(err)) && strstr(err, "API key"));
+    str_lcpy(cfg.openai_api_key, "ok", sizeof(cfg.openai_api_key));
+    assert(config_validate(&cfg, MODE_RUN, err, sizeof(err)));
+
+    /* the setup message follows the provider asked for, not cfg.provider */
+    config_init_defaults(&d);
+    assert(config_render_prompt(&d, "p"));
+    strbuf_t sb;
+    strbuf_init(&sb, 1024);
+    assert(ai_build_setup_json_for(&d, "openai", &sb));
+    assert(strstr(sb.data, "session.update") != NULL && strcmp(d.provider, "gemini") == 0);
+    assert(strstr(sb.data, d.openai_model) != NULL && strstr(sb.data, d.openai_voice) != NULL);
+    assert(strstr(sb.data, d.gemini_model) == NULL);
+    sb.len = 0;
+    sb.data[0] = '\0';
+    assert(ai_build_setup_json_for(&d, "gemini", &sb));
+    assert(strstr(sb.data, "\"setup\"") != NULL);
+    assert(strstr(sb.data, d.gemini_model) != NULL && strstr(sb.data, d.openai_model) == NULL);
+    strbuf_free(&sb);
+    config_free(&d);
+    config_free(&cfg);
+    unlink(path);
+}
+
 /* ---- health / alerts ---- */
 
 static void test_health_file_and_verdicts(void) {
@@ -673,6 +812,10 @@ int main(void) {
     test_config_log_keys();
     test_health_file_and_verdicts();
     test_sip_watch();
+    test_failover_breaker();
+    test_failover_text_classifier();
+    test_config_fallback_and_greetings();
+    test_config_drive_key_and_file_mode();
     printf("All native C unit tests passed.\n");
     return 0;
 }

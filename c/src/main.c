@@ -2,6 +2,7 @@
 #include "audio.h"
 #include "config.h"
 #include "drive.h"
+#include "failover.h"
 #include "health.h"
 #include "http.h"
 #include "sip.h"
@@ -37,11 +38,37 @@ typedef struct {
     bool ai_done;
     bool ai_error;
     char end_reason[32];
+    char provider[16];        /* the AI provider this call actually used */
+    char ai_error_text[160];  /* why the AI session failed, if it did (from the provider) */
 
     call_stats_t st;
     uint64_t last_voice_ms;   /* last time the caller was heard (while the AI was quiet) */
     bool awaiting_reply;      /* caller spoke; waiting for the AI's first audio */
 } active_call_ctx_t;
+
+/* One greeting recording per provider (index 0 = gemini, 1 = openai); either may be empty. */
+typedef struct {
+    int16_t *pcm;
+    size_t n;
+} greeting_t;
+
+typedef struct {
+    greeting_t by_provider[2];
+} greetings_t;
+
+static const char *greeting_path(const screener_config_t *cfg, const char *provider) {
+    const char *own = strcmp(provider, "openai") == 0 ? cfg->greeting_openai : cfg->greeting_gemini;
+    return own[0] ? own : cfg->greeting;
+}
+
+static const greeting_t *greeting_for(const greetings_t *gs, const char *provider) {
+    if (!gs) return NULL;
+    return &gs->by_provider[strcmp(provider, "openai") == 0 ? 1 : 0];
+}
+
+static void greetings_free(greetings_t *gs) {
+    for (int i = 0; i < 2; i++) { free(gs->by_provider[i].pcm); gs->by_provider[i] = (greeting_t){0}; }
+}
 
 static active_call_ctx_t *call_ctx_create(bool with_rec) {
     active_call_ctx_t *c = calloc(1, sizeof(active_call_ctx_t));
@@ -133,6 +160,7 @@ static void cb_turn_complete(void *ud) {
 static void cb_error(void *ud, const char *reason) {
     active_call_ctx_t *c = (active_call_ctx_t *)ud;
     LOGE(LT_AI, "AI session error: %.200s", reason ? reason : "unknown");
+    str_lcpy(c->ai_error_text, reason ? reason : "", sizeof(c->ai_error_text));
     str_lcpy(c->end_reason, "error", sizeof(c->end_reason));
     c->ai_error = true;
     c->ai_done = true;
@@ -152,13 +180,18 @@ static ai_callbacks_t make_ai_cbs(void) {
 }
 
 /* ai_connect blocks the event loop (DNS + TCP + TLS + provider setup), so time it. */
-static ai_client_t *timed_ai_connect(const screener_config_t *cfg, const ai_callbacks_t *cbs,
-                                     active_call_ctx_t *ctx, bool at_ring) {
+static ai_client_t *timed_ai_connect(const screener_config_t *cfg, const char *provider, int budget_ms,
+                                     const ai_callbacks_t *cbs, active_call_ctx_t *ctx, bool at_ring,
+                                     ai_fail_t *why, uint64_t waiting_since_ms) {
     uint64_t t0 = now_ms();
-    ai_client_t *ai = ai_connect(cfg, cbs, ctx);
+    ai_client_t *ai = ai_connect_as(cfg, provider, cbs, ctx, budget_ms, why);
     uint32_t ms = (uint32_t)(now_ms() - t0);
-    LOGD(LT_AI, "AI connect (%s) %s in %u ms", at_ring ? "during ring" : "on answer", ai ? "ok" : "FAILED", ms);
+    LOGD(LT_AI, "AI connect to %s (%s) %s in %u ms", provider, at_ring ? "during ring" : "on answer",
+         ai ? "ok" : "FAILED", ms);
     if (ai) {
+        str_lcpy(ctx->provider, provider, sizeof(ctx->provider));
+        /* the caller waited for every attempt, including failed ones before this one */
+        ms = (uint32_t)(now_ms() - (waiting_since_ms ? waiting_since_ms : t0));
         stats_note_conn(&ctx->st, ms, at_ring);
         if (ms > STATS_CONN_WARN_MS) {
             LOGW(LT_PERF, "AI connect took %u ms (the call loop waits for it)", ms);
@@ -215,6 +248,9 @@ static void configure_logging(const screener_config_t *cfg, int verbosity) {
 
     if (bad_level) LOGW(LT_CALL, "LOG_LEVEL '%.16s' not recognised (use error, warn, info or debug); using info", cfg->log_level);
     if (bad_topics) LOGW(LT_CALL, "LOG_TOPICS '%.40s' not recognised; using all", cfg->log_topics);
+    if (cfg->loose_file_mode) {
+        LOGW(LT_CALL, "Config file is readable by other users but holds every key and password; run: chmod 600 <config file>");
+    }
     if (cfg->unknown_keys > 0) {
         LOGI(LT_CALL, "Config: ignored %d unknown key%s (first: %s)", cfg->unknown_keys,
              cfg->unknown_keys == 1 ? "" : "s", cfg->first_unknown);
@@ -231,7 +267,7 @@ static void configure_logging(const screener_config_t *cfg, int verbosity) {
 #define ALERT_RETRY_MS 60000ULL
 #define ALERT_MAX_ATTEMPTS 30
 
-enum { ALERT_STARTED = 0, ALERT_SIP_LOST, ALERT_SIP_BACK, ALERT_SLOTS };
+enum { ALERT_STARTED = 0, ALERT_SIP_LOST, ALERT_SIP_BACK, ALERT_AI_SWITCHED, ALERT_AI_BACK, ALERT_SLOTS };
 
 typedef struct {
     bool active;
@@ -428,6 +464,84 @@ static int run_heartbeat(const screener_config_t *cfg) {
     return 1;
 }
 
+/* ---- AI provider with automatic fallback ---- */
+
+static failover_t g_failover;
+static uint64_t g_last_connect_fail_ms; /* when connect_ai last failed completely */
+
+static const char *provider_label(const char *p) {
+    return strcmp(p, "openai") == 0 ? "OpenAI" : "Gemini";
+}
+
+/* The main provider refused us: remember it, and tell the owner once per trip. */
+static void trip_primary(const screener_config_t *cfg, tg_bot_t *bot, const char *why) {
+    const char *primary = cfg->provider;
+    const char *fallback = cfg->fallback_provider;
+    if (!failover_trip(&g_failover, now_ms(), (uint64_t)cfg->fallback_retry_min * 60000ULL)) return;
+    LOGW(LT_AI, "%s turned us away (%.100s); using %s for the next %d min",
+         provider_label(primary), why, provider_label(fallback), cfg->fallback_retry_min);
+    if (!bot) return;
+    char msg[220];
+    snprintf(msg, sizeof(msg),
+             "\xE2\x9A\xA0\xEF\xB8\x8F %s refused the connection (quota, key or limit). Calls now use %s; %s is tried again in %d min.",
+             provider_label(primary), provider_label(fallback), provider_label(primary), cfg->fallback_retry_min);
+    g_health.alert[ALERT_AI_BACK].active = false; /* an unsent "back" message is stale now */
+    alert_arm(&g_health.alert[ALERT_AI_SWITCHED], bot, msg);
+}
+
+/*
+ * Connect to the AI. With FALLBACK_PROVIDER set: if the main provider turns us away
+ * (quota, key, limit) we remember that for FALLBACK_RETRY_MINUTES and use the fallback
+ * straight away on later calls, then try the main one again. A plain network failure
+ * only moves this one call to the fallback. Never switches in the middle of a call.
+ */
+static ai_client_t *connect_ai(const screener_config_t *cfg, const ai_callbacks_t *cbs,
+                               active_call_ctx_t *ctx, bool at_ring, tg_bot_t *bot) {
+    const char *primary = cfg->provider;
+    const char *fallback = cfg->fallback_provider[0] ? cfg->fallback_provider : NULL;
+    if (!fallback) return timed_ai_connect(cfg, primary, 0, cbs, ctx, at_ring, NULL, 0);
+
+    /* The call loop waits for us. If we already failed at ring a moment ago, do not repeat the full wait. */
+    uint64_t t_begin = now_ms();
+    bool retry_soon = g_last_connect_fail_ms && t_begin - g_last_connect_fail_ms < 15000;
+    const int budget_ms = retry_soon ? 4000 : 12000;
+    bool primary_first = failover_primary_ok(&g_failover, t_begin);
+    const char *order[2] = { primary_first ? primary : fallback, primary_first ? fallback : primary };
+
+    for (int i = 0; i < 2; i++) {
+        const char *prov = order[i];
+        bool is_primary = strcmp(prov, primary) == 0;
+        ai_fail_t why = AI_FAIL_NONE;
+        ai_client_t *ai = timed_ai_connect(cfg, prov, budget_ms, cbs, ctx, at_ring, &why, t_begin);
+        if (ai) {
+            g_last_connect_fail_ms = 0;
+            if (is_primary && failover_clear(&g_failover)) {
+                LOGI(LT_AI, "%s is accepting connections again", provider_label(primary));
+                if (bot) {
+                    char msg[160];
+                    snprintf(msg, sizeof(msg), "\xE2\x9C\x85 %s is working again. Calls use it as before.", provider_label(primary));
+                    g_health.alert[ALERT_AI_SWITCHED].active = false; /* an unsent "refused" message is stale now */
+                    alert_arm(&g_health.alert[ALERT_AI_BACK], bot, msg);
+                }
+            } else if (!is_primary) {
+                if (primary_first) LOGI(LT_AI, "Using %s for this call (%s did not connect)", provider_label(prov), provider_label(primary));
+                else LOGI(LT_AI, "Using %s (%s is paused after refusing us)", provider_label(prov), provider_label(primary));
+            }
+            return ai;
+        }
+        if (is_primary && why == AI_FAIL_REJECTED) {
+            trip_primary(cfg, bot, "refused the connection");
+        } else if (!is_primary && why == AI_FAIL_REJECTED) {
+            /* A dead spare is invisible until the day it is needed; say so now. */
+            static log_rl_t rl_fb;
+            LOG_RL(LOG_WARN, &rl_fb, 3600000, LT_AI,
+                   "The fallback provider %s refused the connection (check its API key and quota)", provider_label(prov));
+        }
+    }
+    g_last_connect_fail_ms = now_ms();
+    return NULL;
+}
+
 static void print_usage(void) {
     fprintf(stderr,
             "Usage: airfiber-screener [-c config_path] [-q|-v|-vv] <doctor|echo|run|heartbeat>\n"
@@ -453,24 +567,37 @@ static int run_doctor(const screener_config_t *cfg, bool loaded) {
     printf("Owner name:    %s\n", cfg->owner_name);
     printf("SIP codec:     %s\n", cfg->sip_codec);
     printf("Drive webhook: %s (audio=%s, logs=%s)\n",
-           cfg->drive_webhook_url[0] ? "configured" : "off",
+           !cfg->drive_webhook_url[0] ? "off" : cfg->drive_key[0] ? "configured" : "configured, DRIVE_KEY MISSING",
            cfg->drive_upload_audio ? "yes" : "no",
            cfg->drive_upload_logs ? "yes" : "no");
 
-    if (cfg->greeting[0]) {
+    if (cfg->fallback_provider[0]) {
+        bool fo = strcmp(cfg->fallback_provider, "openai") == 0;
+        printf("Fallback:      %s (%s, voice %s) after %s turns us away; main provider retried after %d min\n",
+               cfg->fallback_provider, fo ? cfg->openai_model : cfg->gemini_model,
+               fo ? cfg->openai_voice : cfg->gemini_voice, cfg->provider, cfg->fallback_retry_min);
+    } else {
+        printf("Fallback:      none (set FALLBACK_PROVIDER to switch when the main provider is out of quota)\n");
+    }
+    static const char *const provs[2] = { "gemini", "openai" };
+    bool any_greeting = false;
+    for (int i = 0; i < 2; i++) {
+        if (strcmp(provs[i], cfg->provider) != 0 && strcmp(provs[i], cfg->fallback_provider) != 0) continue;
+        const char *path = greeting_path(cfg, provs[i]);
+        if (!path[0]) continue;
+        any_greeting = true;
         int16_t *samples = NULL;
         size_t count = 0;
-        if (load_greeting_pcm8k(cfg->greeting, &samples, &count)) {
-            printf("Greeting WAV:  %s (%llu.%02llus @ 8kHz OK)\n", cfg->greeting,
+        if (load_greeting_pcm8k(path, &samples, &count)) {
+            printf("Greeting (%s): %s (%llu.%02llus @ 8kHz OK)\n", provs[i], path,
                    (unsigned long long)(count / 8000ULL),
                    (unsigned long long)(((count % 8000ULL) * 100ULL) / 8000ULL));
             free(samples);
         } else {
-            printf("Greeting WAV:  FAILED to load %s\n", cfg->greeting);
+            printf("Greeting (%s): FAILED to load %s\n", provs[i], path);
         }
-    } else {
-        printf("Greeting WAV:  not set\n");
     }
+    if (!any_greeting) printf("Greeting WAV:  not set\n");
 
     char err[256] = {0};
     if (config_validate(cfg, MODE_RUN, err, sizeof(err))) {
@@ -483,7 +610,7 @@ static int run_doctor(const screener_config_t *cfg, bool loaded) {
 
 static void handle_active_call(const screener_config_t *cfg, sip_ctx_t *sip,
                                tg_bot_t *bot, run_mode_t mode,
-                               const int16_t *greeting, size_t greeting_samples,
+                               const greetings_t *greetings,
                                active_call_ctx_t *pre_ctx, ai_client_t *pre_ai, int32_t answer_lag_ms) {
     const sip_call_info_t *info = sip_active_call(sip);
     char call_id[64];
@@ -518,15 +645,20 @@ static void handle_active_call(const screener_config_t *cfg, sip_ctx_t *sip,
     ai_client_t *ai = pre_ai;
     if (mode == MODE_RUN && !ai) {
         ai_callbacks_t cbs = make_ai_cbs();
-        ai = timed_ai_connect(cfg, &cbs, ctx, false);
+        ai = connect_ai(cfg, &cbs, ctx, false, bot);
         if (!ai) {
-            LOGE(LT_CALL, "Failed to connect AI provider (%s); hanging up", cfg->provider);
+            LOGE(LT_CALL, "Failed to connect to any AI provider; hanging up");
             str_lcpy(ctx->end_reason, "ai_connect_failed", sizeof(ctx->end_reason));
             sip_hangup(sip);
             goto finish;
         }
     }
 
+    /* The greeting is recorded in one provider's voice, so play the one that matches who speaks next. */
+    const char *voice_provider = ai ? ai_provider_name(ai) : cfg->provider;
+    const greeting_t *gr = greeting_for(greetings, voice_provider);
+    const int16_t *greeting = gr ? gr->pcm : NULL;
+    size_t greeting_samples = gr ? gr->n : 0;
     if (greeting && greeting_samples > 0) {
         if (cfg->greeting_delay_ms > 0) {
             size_t sil_samples = (size_t)cfg->greeting_delay_ms * 8;
@@ -727,11 +859,20 @@ finish:
         if (log_topic_enabled(LT_PII)) str_lcpy(st->from, caller, sizeof(st->from));
         str_lcpy(st->codec, call_codec == SIP_CODEC_AMR ? "AMR" : (call_codec == SIP_CODEC_PCMU ? "PCMU" : "PCMA"),
                  sizeof(st->codec));
-        str_lcpy(st->ai, mode == MODE_RUN ? cfg->provider : "-", sizeof(st->ai));
+        str_lcpy(st->ai, mode == MODE_RUN && ctx->provider[0] ? ctx->provider : "-", sizeof(st->ai));
         stats_finalize(st, dur_ms, stats_cpu_ms());
 
         char line[512];
         stats_format_summary(st, line, sizeof(line));
+        /*
+         * A provider can accept the connection and then refuse the first request (no credit, quota).
+         * That never shows up at connect time, so learn it here: the main provider errored with a
+         * refusal before it said a word. Network drops and our own send failures do not count.
+         */
+        if (mode == MODE_RUN && cfg->fallback_provider[0] && ctx->ai_error && ctx->st.replies == 0 &&
+            strcmp(ctx->provider, cfg->provider) == 0 && failover_is_rejection_text(ctx->ai_error_text)) {
+            trip_primary(cfg, bot, ctx->ai_error_text);
+        }
         bool abnormal = ctx->ai_error || strcmp(ctx->end_reason, "ai_connect_failed") == 0;
         bool flagged = stats_is_flagged(st, abnormal);
         health_note_call(ctx->end_reason, flagged);
@@ -838,6 +979,7 @@ int main(int argc, char **argv) {
     log_add_secret(cfg.telegram_token);
     log_add_secret(cfg.sip_password);
     log_add_secret(cfg.drive_webhook_url);
+    log_add_secret(cfg.drive_key);
 
     char err[256] = {0};
     if (!config_validate(&cfg, mode, err, sizeof(err))) {
@@ -847,19 +989,25 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    int16_t *greeting = NULL;
-    size_t greeting_samples = 0;
-    if (cfg.greeting[0]) {
-        if (!load_greeting_pcm8k(cfg.greeting, &greeting, &greeting_samples)) {
-            fprintf(stderr, "Failed to load greeting WAV (need 8k mu-law or 8k/16k mono PCM16): %s\n",
-                    cfg.greeting);
-            config_free(&cfg);
-            tls_global_cleanup();
-            return 1;
+    greetings_t greetings = {0};
+    {
+        static const char *const provs[2] = { "gemini", "openai" };
+        for (int i = 0; i < 2; i++) {
+            /* a provider that can never answer (not PROVIDER, not FALLBACK_PROVIDER) needs no greeting */
+            if (strcmp(provs[i], cfg.provider) != 0 && strcmp(provs[i], cfg.fallback_provider) != 0) continue;
+            const char *path = greeting_path(&cfg, provs[i]);
+            if (!path[0]) continue;
+            if (!load_greeting_pcm8k(path, &greetings.by_provider[i].pcm, &greetings.by_provider[i].n)) {
+                fprintf(stderr, "Failed to load greeting WAV (need 8k mu-law or 8k/16k mono PCM16): %s\n", path);
+                greetings_free(&greetings);
+                config_free(&cfg);
+                tls_global_cleanup();
+                return 1;
+            }
+            size_t n = greetings.by_provider[i].n;
+            LOGI(LT_CALL, "Loaded %s greeting %s (%llu.%02llus @ 8kHz)", provs[i], path,
+                 (unsigned long long)(n / 8000ULL), (unsigned long long)(((n % 8000ULL) * 100ULL) / 8000ULL));
         }
-        LOGI(LT_CALL, "Loaded greeting %s (%llu.%02llus @ 8kHz)", cfg.greeting,
-                (unsigned long long)(greeting_samples / 8000ULL),
-                (unsigned long long)(((greeting_samples % 8000ULL) * 100ULL) / 8000ULL));
     }
 
     signal(SIGPIPE, SIG_IGN);
@@ -869,7 +1017,7 @@ int main(int argc, char **argv) {
     sip_ctx_t *sip = sip_create(&cfg);
     if (!sip) {
         fprintf(stderr, "Failed to allocate SIP client\n");
-        free(greeting);
+        greetings_free(&greetings);
         config_free(&cfg);
         tls_global_cleanup();
         return 1;
@@ -878,6 +1026,7 @@ int main(int argc, char **argv) {
         LOGW(LT_CALL, "Initial SIP connect failed; will keep retrying every 5s");
     }
 
+    failover_init(&g_failover);
     tg_bot_t *bot = (mode == MODE_RUN) ? tg_start(cfg.telegram_token, cfg.telegram_chat_id) : NULL;
     if (mode == MODE_RUN) health_start(&cfg, bot);
     LOGI(LT_CALL, "Started in %s mode. Waiting for SIP registration...", cmd);
@@ -907,7 +1056,7 @@ int main(int argc, char **argv) {
             pre_ctx = call_ctx_create(rec_want);
             if (pre_ctx) {
                 ai_callbacks_t cbs = make_ai_cbs();
-                pre_ai = timed_ai_connect(&cfg, &cbs, pre_ctx, true);
+                pre_ai = connect_ai(&cfg, &cbs, pre_ctx, true, bot);
                 if (!pre_ai) LOGW(LT_CALL, "AI pre-connect during ring failed; will retry on answer");
             }
         } else if (ev == SIP_EV_CALL_ENDED) {
@@ -924,7 +1073,7 @@ int main(int argc, char **argv) {
                 int64_t over = (int64_t)(now_ms() - ring_start_ms) - cfg.sip_answer_delay_ms;
                 lag = over > 0 ? (int32_t)over : 0;
             }
-            handle_active_call(&cfg, sip, bot, mode, greeting, greeting_samples, c, a, lag);
+            handle_active_call(&cfg, sip, bot, mode, &greetings, c, a, lag);
             ring_start_ms = 0;
         }
     }
@@ -937,7 +1086,7 @@ int main(int argc, char **argv) {
     /* procd gives us about 5 s after SIGTERM; leave room for the rest of the cleanup */
     if (!drive_wait_idle(3500)) LOGW(LT_NET, "Shutting down while a Drive upload is still running; it is lost");
     sip_destroy(sip);
-    free(greeting);
+    greetings_free(&greetings);
     config_free(&cfg);
     log_enable_ring(false);
     tls_global_cleanup();

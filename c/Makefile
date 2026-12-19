@@ -44,6 +44,7 @@ CORE_SRCS = \
 	src/log.c \
 	src/stats.c \
 	src/health.c \
+	src/failover.c \
 	src/json.c \
 	src/config.c \
 	$(TLS_SRCS) \

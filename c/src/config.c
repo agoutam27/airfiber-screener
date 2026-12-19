@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static bool parse_bool_str(const char *v, bool *out) {
@@ -14,15 +15,15 @@ static bool parse_bool_str(const char *v, bool *out) {
 
 /* Every key the C client understands. Also the list of keys read from the environment. */
 static const char *const config_keys[] = {
-    "PROVIDER", "OWNER_NAME", "OWNER_NAME_HI",
+    "PROVIDER", "FALLBACK_PROVIDER", "FALLBACK_RETRY_MINUTES", "OWNER_NAME", "OWNER_NAME_HI",
     "GEMINI_API_KEY", "GEMINI_MODEL", "GEMINI_VOICE",
     "OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_VOICE",
     "TELEGRAM_TOKEN", "TELEGRAM_CHAT_ID",
     "SIP_IDENTITY", "SIP_REGISTRAR", "SIP_PROXY", "SIP_USERNAME", "SIP_PASSWORD",
     "SIP_REALM", "SIP_INSTANCE_ID", "SIP_USER_AGENT", "SIP_VERIFY_SERVER",
-    "SIP_CODEC", "SIP_ANSWER_DELAY", "GREETING", "GREETING_DELAY",
+    "SIP_CODEC", "SIP_ANSWER_DELAY", "GREETING", "GREETING_GEMINI", "GREETING_OPENAI", "GREETING_DELAY",
     "PROMPT_FILE", "MAX_CALL_SECONDS",
-    "DRIVE_WEBHOOK_URL", "DRIVE_UPLOAD_AUDIO", "DRIVE_UPLOAD_LOGS",
+    "DRIVE_WEBHOOK_URL", "DRIVE_KEY", "DRIVE_UPLOAD_AUDIO", "DRIVE_UPLOAD_LOGS",
     "LOG_LEVEL", "LOG_TOPICS",
     "ALERT_SIP_AFTER", "HEARTBEAT_URL", "HEARTBEAT_KEY", "HEARTBEAT_NAME", "STATUS_FILE",
 };
@@ -37,6 +38,8 @@ static bool is_known_key(const char *k) {
 static void apply_kv(screener_config_t *cfg, const char *k, const char *v) {
     if (!k || !v) return;
     if (strcmp(k, "PROVIDER") == 0)               str_lcpy(cfg->provider, v, sizeof(cfg->provider));
+    else if (strcmp(k, "FALLBACK_PROVIDER") == 0) str_lcpy(cfg->fallback_provider, v, sizeof(cfg->fallback_provider));
+    else if (strcmp(k, "FALLBACK_RETRY_MINUTES") == 0 && *v) cfg->fallback_retry_min = atoi(v);
     else if (strcmp(k, "OWNER_NAME") == 0 && *v)  str_lcpy(cfg->owner_name, v, sizeof(cfg->owner_name));
     else if (strcmp(k, "OWNER_NAME_HI") == 0)     str_lcpy(cfg->owner_name_hi, v, sizeof(cfg->owner_name_hi));
     else if (strcmp(k, "GEMINI_API_KEY") == 0)    str_lcpy(cfg->gemini_api_key, v, sizeof(cfg->gemini_api_key));
@@ -59,10 +62,13 @@ static void apply_kv(screener_config_t *cfg, const char *k, const char *v) {
     else if (strcmp(k, "SIP_CODEC") == 0 && *v)   str_lcpy(cfg->sip_codec, v, sizeof(cfg->sip_codec));
     else if (strcmp(k, "SIP_ANSWER_DELAY") == 0 && *v) cfg->sip_answer_delay_ms = (int)(strtod(v, NULL) * 1000.0);
     else if (strcmp(k, "GREETING") == 0)          str_lcpy(cfg->greeting, v, sizeof(cfg->greeting));
+    else if (strcmp(k, "GREETING_GEMINI") == 0)   str_lcpy(cfg->greeting_gemini, v, sizeof(cfg->greeting_gemini));
+    else if (strcmp(k, "GREETING_OPENAI") == 0)   str_lcpy(cfg->greeting_openai, v, sizeof(cfg->greeting_openai));
     else if (strcmp(k, "GREETING_DELAY") == 0 && *v) cfg->greeting_delay_ms = (int)(strtod(v, NULL) * 1000.0);
     else if (strcmp(k, "PROMPT_FILE") == 0 && *v) str_lcpy(cfg->prompt_file, v, sizeof(cfg->prompt_file));
     else if (strcmp(k, "MAX_CALL_SECONDS") == 0 && *v) cfg->max_call_seconds = atoi(v);
     else if (strcmp(k, "DRIVE_WEBHOOK_URL") == 0) str_lcpy(cfg->drive_webhook_url, v, sizeof(cfg->drive_webhook_url));
+    else if (strcmp(k, "DRIVE_KEY") == 0)         str_lcpy(cfg->drive_key, v, sizeof(cfg->drive_key));
     else if (strcmp(k, "DRIVE_UPLOAD_AUDIO") == 0) { bool b; if (parse_bool_str(v, &b)) cfg->drive_upload_audio = b; }
     else if (strcmp(k, "DRIVE_UPLOAD_LOGS") == 0) { bool b; if (parse_bool_str(v, &b)) cfg->drive_upload_logs = b; }
     else if (strcmp(k, "LOG_LEVEL") == 0)         str_lcpy(cfg->log_level, v, sizeof(cfg->log_level));
@@ -77,6 +83,7 @@ static void apply_kv(screener_config_t *cfg, const char *k, const char *v) {
 void config_init_defaults(screener_config_t *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     str_lcpy(cfg->provider, "gemini", sizeof(cfg->provider));
+    cfg->fallback_retry_min = 180;
     str_lcpy(cfg->owner_name, "the owner", sizeof(cfg->owner_name));
     str_lcpy(cfg->gemini_model, "gemini-live-1", sizeof(cfg->gemini_model));
     str_lcpy(cfg->gemini_voice, "en-in-csagent-1", sizeof(cfg->gemini_voice));
@@ -166,6 +173,8 @@ static bool load_prompt_file(screener_config_t *cfg) {
 static void parse_env_file(screener_config_t *cfg, const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) return;
+    struct stat st;
+    if (fstat(fileno(f), &st) == 0 && (st.st_mode & 077) != 0) cfg->loose_file_mode = true;
     char line[1024];
     while (fgets(line, sizeof(line), f)) {
         char *s = str_trim(line);
@@ -220,6 +229,20 @@ bool config_validate(const screener_config_t *cfg, run_mode_t mode, char *err, s
         str_lcpy(err, "PROVIDER must be gemini or openai", err_cap);
         return false;
     }
+    if (cfg->fallback_provider[0]) {
+        if (strcmp(cfg->fallback_provider, "gemini") != 0 && strcmp(cfg->fallback_provider, "openai") != 0) {
+            str_lcpy(err, "FALLBACK_PROVIDER must be gemini, openai or empty", err_cap);
+            return false;
+        }
+        if (strcmp(cfg->fallback_provider, cfg->provider) == 0) {
+            str_lcpy(err, "FALLBACK_PROVIDER must be the other provider, not the same as PROVIDER", err_cap);
+            return false;
+        }
+        if (cfg->fallback_retry_min < 1 || cfg->fallback_retry_min > 10080) {
+            str_lcpy(err, "FALLBACK_RETRY_MINUTES must be between 1 and 10080", err_cap);
+            return false;
+        }
+    }
     if (cfg->alert_sip_after_s < 0) {
         str_lcpy(err, "ALERT_SIP_AFTER must be 0 (off) or a number of seconds", err_cap);
         return false;
@@ -253,8 +276,19 @@ bool config_validate(const screener_config_t *cfg, run_mode_t mode, char *err, s
         str_lcpy(err, "Missing OPENAI_API_KEY", err_cap);
         return false;
     }
+    if (cfg->fallback_provider[0] &&
+        ((strcmp(cfg->fallback_provider, "gemini") == 0 && !cfg->gemini_api_key[0]) ||
+         (strcmp(cfg->fallback_provider, "openai") == 0 && !cfg->openai_api_key[0]))) {
+        str_lcpy(err, "FALLBACK_PROVIDER is set but its API key is missing", err_cap);
+        return false;
+    }
     if (!cfg->telegram_token[0] || cfg->telegram_chat_id <= 0) {
         str_lcpy(err, "Missing TELEGRAM_TOKEN or positive TELEGRAM_CHAT_ID", err_cap);
+        return false;
+    }
+    if (cfg->drive_webhook_url[0] && strlen(cfg->drive_key) < 16) {
+        str_lcpy(err, "DRIVE_WEBHOOK_URL is set but DRIVE_KEY is missing or shorter than 16 characters "
+                      "(the Drive script rejects uploads without it)", err_cap);
         return false;
     }
     return true;

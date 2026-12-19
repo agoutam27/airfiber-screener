@@ -240,12 +240,38 @@ static void test_rx_buffer_shrinks_after_drain(void) {
     feed_reset();
 }
 
+static void test_close_frame_code_and_reason(void) {
+    feed_reset();
+    ws_conn_t *ws = make_ws();
+    assert(!ws_peer_closed(ws));
+    const uint8_t close_payload[] = {0x03, 0xF0, 'q', 'u', 'o', 't', 'a', ' ', 0x01, 'x'}; /* 1008, "quota ?x" */
+    feed_frame(0x80 | WS_OP_CLOSE, close_payload, sizeof(close_payload));
+    uint8_t op = 0;
+    char *msg = NULL;
+    size_t len = 0;
+    assert(ws_poll_recv(ws, &op, &msg, &len) == -1);
+    assert(ws_peer_closed(ws));
+    const char *reason = NULL;
+    assert(ws_close_info(ws, &reason) == 1008);
+    assert(strcmp(reason, "quota ?x") == 0); /* control bytes are made printable */
+    free_ws(ws);
+
+    /* a bare close (no payload) and a link that just drops are told apart */
+    feed_reset();
+    ws = make_ws();
+    feed_frame(0x80 | WS_OP_CLOSE, NULL, 0);
+    assert(ws_poll_recv(ws, &op, &msg, &len) == -1);
+    assert(ws_peer_closed(ws) && ws_close_info(ws, &reason) == 0 && reason[0] == '\0');
+    free_ws(ws);
+}
+
 int main(void) {
     test_large_single_frame();
     test_many_frames_burst();
     test_ping_after_large_frame();
     test_large_fragmented_message();
     test_rx_buffer_shrinks_after_drain();
+    test_close_frame_code_and_reason();
     printf("ws_poll_recv stub-TLS tests passed.\n");
     return 0;
 }

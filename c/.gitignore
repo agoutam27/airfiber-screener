@@ -8,3 +8,4 @@ screener.conf
 *.log
 test_ws_rx
 test_tg_poll
+*.dSYM/

@@ -21,6 +21,9 @@ struct ws_conn {
     uint8_t frag_opcode;
     bool in_frag;
     bool closed;
+    bool peer_closed; /* the server sent a CLOSE frame (as opposed to the link just dropping) */
+    int close_code;   /* from that CLOSE frame, 0 if it carried none */
+    char close_reason[96];
 };
 
 bool ws_compute_accept(const char *client_key_b64, char *out_b64, size_t out_cap) {
@@ -113,10 +116,35 @@ static bool verify_ws_handshake(const char *hdrs, const char *client_key_b64) {
     return false;
 }
 
+bool ws_peer_closed(const ws_conn_t *ws) {
+    return ws && ws->peer_closed;
+}
+
+int ws_close_info(const ws_conn_t *ws, const char **reason) {
+    if (reason) *reason = ws ? ws->close_reason : "";
+    return ws ? ws->close_code : 0;
+}
+
+/* "HTTP/1.1 429 Too Many Requests" -> 429, or 0 if it does not look like a status line. */
+static int parse_http_status(const char *hdr) {
+    if (strncmp(hdr, "HTTP/", 5) != 0) return 0;
+    const char *sp = strchr(hdr, ' ');
+    if (!sp) return 0;
+    int code = atoi(sp + 1);
+    return code >= 100 && code <= 599 ? code : 0;
+}
+
 ws_conn_t *ws_connect(const char *wss_url, const char *extra_headers, int timeout_ms) {
+    return ws_connect_status(wss_url, extra_headers, timeout_ms, NULL);
+}
+
+ws_conn_t *ws_connect_status(const char *wss_url, const char *extra_headers, int timeout_ms, int *http_status) {
+    if (http_status) *http_status = 0;
     https_url_t u;
     if (!parse_https_url(wss_url, &u)) return NULL;
 
+    /* One clock for the whole upgrade: connect, send and read the reply share timeout_ms. */
+    uint64_t overall = now_ms() + (uint64_t)timeout_ms;
     tls_conn_t *tls = tls_connect(u.host, u.port, true, timeout_ms, -1);
     if (!tls) return NULL;
 
@@ -146,13 +174,14 @@ ws_conn_t *ws_connect(const char *wss_url, const char *extra_headers, int timeou
     if (extra_headers && *extra_headers) strbuf_append(&req, extra_headers, strlen(extra_headers));
     strbuf_append_lit(&req, "\r\n");
 
-    bool sent = tls_write_all(tls, req.data, req.len, timeout_ms);
+    int left = (int)(overall > now_ms() ? overall - now_ms() : 0);
+    bool sent = left > 0 && tls_write_all(tls, req.data, req.len, left);
     strbuf_free(&req);
     if (!sent) { tls_close(tls); return NULL; }
 
     uint8_t buf[4096];
     size_t got = 0;
-    uint64_t deadline = now_ms() + (uint64_t)timeout_ms;
+    uint64_t deadline = overall;
     char *hdr_end = NULL;
     while (got < sizeof(buf) - 1) {
         bool eof = false;
@@ -170,8 +199,10 @@ ws_conn_t *ws_connect(const char *wss_url, const char *extra_headers, int timeou
     }
     if (!hdr_end) { tls_close(tls); return NULL; }
     *hdr_end = '\0';
+    int status = parse_http_status((const char *)buf);
+    if (http_status) *http_status = status;
     if (!verify_ws_handshake((char *)buf, key_b64)) {
-        LOGE(LT_NET, "WebSocket handshake verification failed for %s", u.host);
+        LOGE(LT_NET, "WebSocket handshake with %s failed (http=%d)", u.host, status);
         tls_close(tls);
         return NULL;
     }
@@ -307,8 +338,18 @@ int ws_poll_recv(ws_conn_t *ws, uint8_t *opcode_out, char **out_msg, size_t *out
         if (op == WS_OP_PING) {
             ws_send_frame_timeout(ws, WS_OP_PONG, payload, (size_t)plen, 1000);
         } else if (op == WS_OP_CLOSE) {
+            if (plen >= 2) {
+                ws->close_code = (payload[0] << 8) | payload[1];
+                size_t rl = (size_t)plen - 2 < sizeof(ws->close_reason) - 1 ? (size_t)plen - 2 : sizeof(ws->close_reason) - 1;
+                for (size_t i = 0; i < rl; i++) {
+                    unsigned char c = payload[2 + i];
+                    ws->close_reason[i] = (c >= 0x20 && c < 0x7f) ? (char)c : '?';
+                }
+                ws->close_reason[rl] = '\0';
+            }
             free(unmasked);
             ws->closed = true;
+            ws->peer_closed = true;
             return -1;
         } else if (op == WS_OP_PONG) {
             /* ignore */

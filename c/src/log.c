@@ -9,7 +9,7 @@
 #include <unistd.h>
 
 #define LOG_RING_SIZE (32 * 1024)
-#define LOG_MAX_SECRETS 8
+#define LOG_MAX_SECRETS 16
 #define LOG_SECRET_MIN 8
 #define LOG_SECRET_CAP 256
 #define LOG_LINE_MAX 1024

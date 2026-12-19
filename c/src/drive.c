@@ -57,7 +57,8 @@ bool drive_upload_call(const screener_config_t *cfg,
     strbuf_t prefix;
     strbuf_init(&prefix, 2048);
     strbuf_append_lit(&prefix, "{");
-    jbuf_append_kv_str(&prefix, "call_id", call_id ? call_id : "", false);
+    jbuf_append_kv_str(&prefix, "key", cfg->drive_key, false);
+    jbuf_append_kv_str(&prefix, "call_id", call_id ? call_id : "", true);
     jbuf_append_kv_str(&prefix, "caller", caller ? caller : "", true);
     jbuf_append_kv_str(&prefix, "category", category ? category : "unclassified", true);
     jbuf_append_kv_str(&prefix, "summary", summary ? summary : "", true);

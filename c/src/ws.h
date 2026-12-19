@@ -17,6 +17,12 @@ typedef enum {
 typedef struct ws_conn ws_conn_t;
 
 ws_conn_t *ws_connect(const char *wss_url, const char *extra_headers, int timeout_ms);
+/* Same, and reports the HTTP status of the upgrade reply (0 if there was none), e.g. 429 when over quota. */
+ws_conn_t *ws_connect_status(const char *wss_url, const char *extra_headers, int timeout_ms, int *http_status);
+/* True once the server has sent a CLOSE frame. */
+bool ws_peer_closed(const ws_conn_t *ws);
+/* The close code (0 if none) and a printable copy of the reason from the server's CLOSE frame. */
+int ws_close_info(const ws_conn_t *ws, const char **reason);
 int ws_fd(const ws_conn_t *ws);
 bool ws_has_pending(const ws_conn_t *ws);
 bool ws_send_text(ws_conn_t *ws, const char *text, size_t len);

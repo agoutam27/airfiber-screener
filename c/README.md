@@ -117,14 +117,38 @@ On the router (`ssh root@192.168.2.1`):
 
 ---
 
+## Optional: switch AI provider when one runs out
+
+Gemini is the default, with OpenAI as a spare (or the other way round). To have the screener switch by itself when the main one is out of quota, give it both API keys and set:
+
+```
+PROVIDER=gemini
+FALLBACK_PROVIDER=openai
+FALLBACK_RETRY_MINUTES=180
+```
+
+- If the main provider refuses us, that call goes to the fallback and so do the next ones, for `FALLBACK_RETRY_MINUTES` (3 hours by default). After that the next call tries the main provider again; if it works you are switched back. "Refuses" means: an HTTP 4xx when connecting, or an error or close from the provider that mentions quota, billing, a bad key or permission. A provider that accepts the connection and then errors with such a message before saying a word also counts, and the next call switches.
+- A plain network failure, a 5xx, or a provider hiccup (a close that says nothing about quota or keys) moves only that one call to the fallback.
+- Each connect attempt waits at most 12 seconds, so a call that has to fall back can start up to about 24 seconds late.
+- You get a Telegram message when it switches and when the main provider is back.
+- A call never switches halfway. If the AI drops mid-call, that call ends, and the next one uses whichever provider is available.
+- The call summary line shows which provider took the call (`ai=gemini` or `ai=openai`).
+
+**Keeping the voice consistent.** Gemini and OpenAI have their own voices and neither can copy the other's, so callers will hear a difference between the two. What you can control:
+
+- Record a greeting in each provider's voice and set `GREETING_GEMINI` and `GREETING_OPENAI`. The call plays the greeting that matches the provider answering, so the greeting and the AI that follows always sound alike within a call.
+- Pick the two voices that sound closest to you (`GEMINI_VOICE`, `OPENAI_VOICE`). The prompt already asks for an Indian-accented voice for both. Try a few pairs with `echo`-style test calls and keep the best match.
+
 ## Optional: upload call recordings & logs to Google Drive
 
 Since the Mi 3C only has 16 MB of flash, recordings are never saved to disk. If you want call audio and debug logs archived:
 
 1. Create a Google Apps Script Web App using [scripts/drive-webhook.gs](scripts/drive-webhook.gs) (deploy as **Me**, access **Anyone**).
+   In the project's **Script properties** add `DRIVE_KEY` with a long random value (`openssl rand -hex 24`). The script refuses every upload that does not carry it, so a leaked URL alone cannot write to your Drive.
 2. In `screener.conf`, set:
    ```ini
    DRIVE_WEBHOOK_URL=https://script.google.com/macros/s/YOUR_ID/exec
+   DRIVE_KEY=the-same-random-value
    DRIVE_UPLOAD_AUDIO=true
    DRIVE_UPLOAD_LOGS=true
    ```

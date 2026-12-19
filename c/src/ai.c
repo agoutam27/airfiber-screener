@@ -1,4 +1,5 @@
 #include "ai.h"
+#include "failover.h"
 #include "audio.h"
 #include "json.h"
 #include "stats.h"
@@ -66,8 +67,12 @@ static void append_tools_json(strbuf_t *sb, bool openai_format) {
 }
 
 bool ai_build_setup_json(const screener_config_t *cfg, strbuf_t *sb) {
-    if (!cfg || !sb) return false;
-    if (strcmp(cfg->provider, "openai") == 0) {
+    return cfg && ai_build_setup_json_for(cfg, cfg->provider, sb);
+}
+
+bool ai_build_setup_json_for(const screener_config_t *cfg, const char *provider, strbuf_t *sb) {
+    if (!cfg || !provider || !sb) return false;
+    if (strcmp(provider, "openai") == 0) {
         strbuf_append_lit(sb, "{\"type\":\"session.update\",\"session\":{\"type\":\"realtime\",\"model\":");
         jbuf_append_str(sb, cfg->openai_model);
         strbuf_append_lit(sb, ",\"instructions\":");
@@ -166,37 +171,76 @@ static bool wait_ws_json(ws_conn_t *ws, int timeout_ms, jval_t **out_doc) {
 }
 
 ai_client_t *ai_connect(const screener_config_t *cfg, const ai_callbacks_t *cbs, void *userdata) {
-    bool is_openai = strcmp(cfg->provider, "openai") == 0;
+    return ai_connect_as(cfg, cfg->provider, cbs, userdata, 0, NULL);
+}
+
+/*
+ * Connect to `provider` ("gemini" or "openai"). budget_ms caps the whole attempt (0 = the
+ * usual 15 s connect + 20 s setup). On failure *why says whether the provider turned us
+ * away (HTTP 4xx, an error in its setup reply, or it closing the socket on us) or whether
+ * the network just did not work.
+ */
+ai_client_t *ai_connect_as(const screener_config_t *cfg, const char *provider, const ai_callbacks_t *cbs,
+                           void *userdata, int budget_ms, ai_fail_t *why) {
+    if (why) *why = AI_FAIL_NETWORK;
+    bool is_openai = strcmp(provider, "openai") == 0;
+    uint64_t t_start = now_ms();
+    int connect_ms = 15000, setup_ms = 20000;
+    if (budget_ms > 0) {
+        if (connect_ms > budget_ms) connect_ms = budget_ms;
+        if (setup_ms > budget_ms) setup_ms = budget_ms;
+    }
     ws_conn_t *ws = NULL;
+    int http = 0;
 
     if (is_openai) {
         char url[384], hdr[384];
         snprintf(url, sizeof(url), "wss://api.openai.com/v1/realtime?model=%s", cfg->openai_model);
         snprintf(hdr, sizeof(hdr), "Authorization: Bearer %s\r\n", cfg->openai_api_key);
-        ws = ws_connect(url, hdr, 15000);
-        if (!ws) return NULL;
+        ws = ws_connect_status(url, hdr, connect_ms, &http);
     } else {
         char url[512];
         snprintf(url, sizeof(url),
                  "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=%s",
                  cfg->gemini_api_key);
-        ws = ws_connect(url, NULL, 15000);
-        if (!ws) return NULL;
+        ws = ws_connect_status(url, NULL, connect_ms, &http);
+    }
+    if (!ws) {
+        /* 4xx (bad key, quota, forbidden) is the provider saying no; 5xx or nothing is a bad moment */
+        if (why && http >= 400 && http < 500) *why = AI_FAIL_REJECTED;
+        return NULL;
     }
 
     strbuf_t sb;
     strbuf_init(&sb, 4096);
-    bool built = ai_build_setup_json(cfg, &sb);
+    bool built = ai_build_setup_json_for(cfg, provider, &sb);
     bool sent = built && ws_send_text(ws, sb.data, sb.len);
     strbuf_free(&sb);
     if (!sent) { ws_close(ws); return NULL; }
 
-    uint64_t deadline = now_ms() + 20000ULL;
+    uint64_t spent = now_ms() - t_start;
+    uint64_t deadline = now_ms() + (uint64_t)setup_ms;
+    if (budget_ms > 0) {
+        uint64_t cap = spent < (uint64_t)budget_ms ? (uint64_t)budget_ms - spent : 0;
+        if ((uint64_t)setup_ms > cap) deadline = now_ms() + cap;
+    }
     bool ready = false;
+    bool rejected = false;
     while (now_ms() < deadline) {
         int rem = (int)(deadline - now_ms());
         jval_t *doc = NULL;
-        if (!wait_ws_json(ws, rem > 0 ? rem : 1, &doc)) break;
+        if (!wait_ws_json(ws, rem > 0 ? rem : 1, &doc)) {
+            if (ws_peer_closed(ws)) {
+                /* The provider closed on us. Its reason says whether that is a refusal (quota, key) or a hiccup. */
+                const char *reason = "";
+                int code = ws_close_info(ws, &reason);
+                char what[160];
+                snprintf(what, sizeof(what), "closed during setup (code=%d reason=%s)", code, reason);
+                LOGW(LT_AI, "%s %s", provider, what);
+                rejected = failover_is_rejection_text(what);
+            }
+            break;
+        }
         if (is_openai) {
             const char *t = json_get_str(doc, "type");
             if (t && strcmp(t, "session.updated") == 0) { json_free(doc); ready = true; break; }
@@ -204,6 +248,7 @@ ai_client_t *ai_connect(const screener_config_t *cfg, const ai_callbacks_t *cbs,
                 const jval_t *err = json_get(doc, "error");
                 const char *emsg = json_get_str(err, "message");
                 LOGE(LT_AI, "OpenAI rejected session: %.200s", emsg ? emsg : "unknown");
+                rejected = true;
                 json_free(doc);
                 break;
             }
@@ -213,13 +258,18 @@ ai_client_t *ai_connect(const screener_config_t *cfg, const ai_callbacks_t *cbs,
             if (err != NULL) {
                 const char *emsg = json_get_str(err, "message");
                 LOGE(LT_AI, "Gemini rejected setup: %.200s", emsg ? emsg : "unknown");
+                rejected = true;
                 json_free(doc);
                 break;
             }
         }
         json_free(doc);
     }
-    if (!ready) { ws_close(ws); return NULL; }
+    if (!ready) {
+        if (why && rejected) *why = AI_FAIL_REJECTED;
+        ws_close(ws);
+        return NULL;
+    }
 
     ai_client_t *ai = calloc(1, sizeof(ai_client_t));
     if (!ai) { ws_close(ws); return NULL; }
@@ -227,7 +277,12 @@ ai_client_t *ai_connect(const screener_config_t *cfg, const ai_callbacks_t *cbs,
     ai->ws = ws;
     if (cbs) ai->cbs = *cbs;
     ai->ud = userdata;
+    if (why) *why = AI_FAIL_NONE;
     return ai;
+}
+
+const char *ai_provider_name(const ai_client_t *ai) {
+    return ai ? (ai->is_openai ? "openai" : "gemini") : "-";
 }
 
 int ai_fd(const ai_client_t *ai) {
@@ -453,7 +508,15 @@ bool ai_poll(ai_client_t *ai) {
         size_t len = 0;
         int r = ws_poll_recv(ai->ws, &op, &msg, &len);
         if (r < 0) {
-            if (ai->cbs.on_error) ai->cbs.on_error(ai->ud, "AI WebSocket closed");
+            if (ai->cbs.on_error) {
+                char why[160] = "AI WebSocket closed";
+                if (ws_peer_closed(ai->ws)) {
+                    const char *reason = "";
+                    int code = ws_close_info(ai->ws, &reason);
+                    snprintf(why, sizeof(why), "AI WebSocket closed (code=%d reason=%s)", code, reason);
+                }
+                ai->cbs.on_error(ai->ud, why);
+            }
             return false;
         }
         if (r == 0) break;

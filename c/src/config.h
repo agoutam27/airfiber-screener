@@ -13,6 +13,8 @@ typedef enum {
 
 typedef struct {
     char provider[16];          /* "gemini" or "openai" */
+    char fallback_provider[16]; /* "" = none; otherwise the other provider, used when `provider` turns us away */
+    int fallback_retry_min;     /* how long to stay on the fallback before trying `provider` again */
     char owner_name[64];
     char owner_name_hi[64];
 
@@ -40,11 +42,14 @@ typedef struct {
     int sip_answer_delay_ms;
 
     char greeting[256];
+    char greeting_gemini[256];  /* optional per-provider greeting; falls back to `greeting` */
+    char greeting_openai[256];
     int greeting_delay_ms;
     char prompt_file[256];
     int max_call_seconds;
 
     char drive_webhook_url[512];
+    char drive_key[128];        /* shared secret the Apps Script checks (DRIVE_KEY script property) */
     bool drive_upload_audio;
     bool drive_upload_logs;
 
@@ -57,6 +62,7 @@ typedef struct {
     char log_level[16];         /* "" = not set; see log_parse_level */
     char log_topics[64];        /* "" = not set; see log_parse_topics */
     int unknown_keys;           /* keys in the config file we do not recognise */
+    bool loose_file_mode;       /* config file is readable by group/other (it holds every secret) */
     char first_unknown[32];
 
     char *prompt;               /* heap-allocated rendered prompt */

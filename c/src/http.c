@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 bool parse_https_url(const char *url, https_url_t *out) {
     if (!url || !out) return false;
@@ -253,6 +254,24 @@ static int http_once(const char *method, const char *url, const char *bearer_or_
     return status;
 }
 
+/* A redirect that still carries a body or bearer token may only stay on the same host or go to a
+ * Google host (Apps Script answers with a hop to script.googleusercontent.com). */
+static bool host_is_google(const char *h) {
+    static const char *const sfx[] = { ".google.com", ".googleusercontent.com" };
+    size_t hl = strlen(h);
+    for (size_t i = 0; i < sizeof(sfx) / sizeof(sfx[0]); i++) {
+        size_t sl = strlen(sfx[i]);
+        if (hl > sl && strcasecmp(h + hl - sl, sfx[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool redirect_target_ok(const char *cur_url, const char *loc) {
+    https_url_t a, b;
+    if (!parse_https_url(cur_url, &a) || !parse_https_url(loc, &b)) return false;
+    return strcasecmp(a.host, b.host) == 0 || host_is_google(b.host);
+}
+
 static int http_exec_redirects(const char *url, const char *bearer_or_null,
                                const char *body, size_t body_len,
                                http_stream_cb_t stream_cb, void *stream_ud,
@@ -279,6 +298,10 @@ static int http_exec_redirects(const char *url, const char *bearer_or_null,
             body_len = 0;
             stream_cb = NULL;
             stream_ud = NULL;
+        }
+        if (loc[0] != '/' && (body || bearer_or_null || stream_cb) && !redirect_target_ok(cur_url, loc)) {
+            /* A 307/308 would replay the POST body (keys, call data) to wherever Location says. */
+            return -1;
         }
         if (loc[0] == '/') {
             https_url_t u;
