@@ -21,6 +21,15 @@ void tg_notify_update(tg_bot_t *bot, const char *call_id, const char *caller, co
 void tg_notify_finish(tg_bot_t *bot, const char *call_id, const char *caller,
                       const char *category, const char *summary, const call_classification_t *cls);
 
+/*
+ * Send a plain message (used for health alerts). Queued; never blocks. It is tried once.
+ * Returns an id for tg_alert_status(), or 0 if it could not be queued.
+ */
+uint32_t tg_notify_text(tg_bot_t *bot, const char *text);
+
+/* 0 = still waiting to be sent, 1 = Telegram accepted it, -1 = it failed (or the id is unknown). */
+int tg_alert_status(tg_bot_t *bot, uint32_t seq);
+
 /* Returns the counters gathered since the previous call, then resets them. */
 void tg_take_stats(tg_bot_t *bot, tg_stats_t *out);
 

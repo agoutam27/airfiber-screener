@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 typedef struct {
     const char *prefix;
@@ -90,7 +91,15 @@ bool drive_upload_call(const screener_config_t *cfg,
 
     strbuf_t logs_json;
     strbuf_init(&logs_json, 16);
-    if (cfg->drive_upload_logs) {
+    /* With the "pii" topic on, the ring holds unmasked numbers; never ship those off the device. */
+    bool logs_wanted = cfg->drive_upload_logs;
+    if (logs_wanted && log_topic_enabled(LT_PII)) {
+        static log_rl_t rl_pii;
+        LOG_RL(LOG_WARN, &rl_pii, 3600000, LT_NET,
+               "Not attaching logs to the Drive upload: LOG_TOPICS includes pii, so they hold phone numbers");
+        logs_wanted = false;
+    }
+    if (logs_wanted) {
         char *logs = malloc(32768);
         if (logs) {
             log_dump_ring(logs, 32768);
@@ -147,6 +156,33 @@ typedef struct {
     size_t wav_len;
 } drive_async_job_t;
 
+/* Uploads in flight, so shutdown can wait for them instead of pulling TLS and logging out from under them. */
+static pthread_mutex_t g_up_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_up_cv = PTHREAD_COND_INITIALIZER;
+static int g_up_running;
+
+static void upload_done(void) {
+    pthread_mutex_lock(&g_up_mu);
+    g_up_running--;
+    pthread_cond_broadcast(&g_up_cv);
+    pthread_mutex_unlock(&g_up_mu);
+}
+
+bool drive_wait_idle(int timeout_ms) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += timeout_ms / 1000;
+    ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    pthread_mutex_lock(&g_up_mu);
+    while (g_up_running > 0) {
+        if (pthread_cond_timedwait(&g_up_cv, &g_up_mu, &ts) != 0) break;
+    }
+    bool idle = g_up_running == 0;
+    pthread_mutex_unlock(&g_up_mu);
+    return idle;
+}
+
 static void *drive_worker(void *arg) {
     drive_async_job_t *j = (drive_async_job_t *)arg;
     screener_config_t tmp;
@@ -163,6 +199,7 @@ static void *drive_worker(void *arg) {
     free(j->transcript);
     free(j->wav_bytes);
     free(j);
+    upload_done();
     return NULL;
 }
 
@@ -197,6 +234,10 @@ void drive_upload_async(const screener_config_t *cfg,
     j->duration_ms = duration_ms;
     j->wav_bytes = wav_owned;
     j->wav_len = wav_len;
+
+    pthread_mutex_lock(&g_up_mu);
+    g_up_running++;
+    pthread_mutex_unlock(&g_up_mu);
 
     pthread_attr_t attr;
     pthread_attr_init(&attr);

@@ -24,4 +24,10 @@ void drive_upload_async(const screener_config_t *cfg,
                         uint64_t duration_ms,
                         uint8_t *wav_owned, size_t wav_len);
 
+/*
+ * Wait for background uploads to finish (used at shutdown). Returns false if some are
+ * still running after timeout_ms.
+ */
+bool drive_wait_idle(int timeout_ms);
+
 #endif

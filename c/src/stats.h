@@ -22,8 +22,8 @@
 
 typedef struct {
     /* identity (filled in at the end) */
-    char end[24];
-    char cat[24];
+    char end[32];
+    char cat[32];
     char from[48];  /* already masked */
     char codec[8];
     char ai[8];

@@ -8,6 +8,7 @@ typedef enum {
     MODE_DOCTOR = 0,
     MODE_ECHO,
     MODE_RUN,
+    MODE_HEARTBEAT,
 } run_mode_t;
 
 typedef struct {
@@ -46,6 +47,12 @@ typedef struct {
     char drive_webhook_url[512];
     bool drive_upload_audio;
     bool drive_upload_logs;
+
+    int alert_sip_after_s;      /* Telegram alert when SIP stays unregistered this long; 0 = off */
+    char heartbeat_url[512];    /* outside watcher (see docs/ALERTS.md); empty = no heartbeat */
+    char heartbeat_key[128];
+    char heartbeat_name[48];
+    char status_file[200];
 
     char log_level[16];         /* "" = not set; see log_parse_level */
     char log_topics[64];        /* "" = not set; see log_parse_topics */

@@ -2,6 +2,8 @@
 #include "audio.h"
 #include "config.h"
 #include "drive.h"
+#include "health.h"
+#include "http.h"
 #include "sip.h"
 #include "stats.h"
 #include "telegram.h"
@@ -13,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t g_stop = 0;
@@ -164,12 +167,23 @@ static ai_client_t *timed_ai_connect(const screener_config_t *cfg, const ai_call
     return ai;
 }
 
-/* Send one batch of caller audio to the AI and remember the slowest send. */
-static void timed_ai_send(active_call_ctx_t *ctx, ai_client_t *ai, const int16_t *pcm, size_t n) {
+/*
+ * Send one batch of caller audio to the AI and remember the slowest send. A failed send
+ * means the AI link is gone (each attempt already waited up to 5 s), so end the call
+ * instead of retrying on every RTP packet.
+ */
+static bool timed_ai_send(active_call_ctx_t *ctx, ai_client_t *ai, const int16_t *pcm, size_t n) {
     uint64_t t0 = now_ms();
-    ai_send_audio(ai, pcm, n);
+    bool ok = ai_send_audio(ai, pcm, n);
     uint32_t ms = (uint32_t)(now_ms() - t0);
     if (ms > ctx->st.aisend_max_ms) ctx->st.aisend_max_ms = ms;
+    if (!ok && !ctx->ai_error) {
+        LOGW(LT_AI, "Sending audio to the AI failed after %u ms; ending the call", ms);
+        str_lcpy(ctx->end_reason, "ai_send_failed", sizeof(ctx->end_reason));
+        ctx->ai_error = true;
+        ctx->ai_done = true;
+    }
+    return ok;
 }
 
 static bool has_voice(const int16_t *pcm, size_t n) {
@@ -207,15 +221,223 @@ static void configure_logging(const screener_config_t *cfg, int verbosity) {
     }
 }
 
+/* ---- health: status file for the heartbeat command, plus the SIP-lost Telegram alert ---- */
+
+/*
+ * An alert is sent once per attempt. If Telegram does not accept it (no internet is the
+ * usual reason, and it is also the usual reason SIP drops), it is tried again every
+ * ALERT_RETRY_MS until it goes through or ALERT_MAX_ATTEMPTS is used up.
+ */
+#define ALERT_RETRY_MS 60000ULL
+#define ALERT_MAX_ATTEMPTS 30
+
+enum { ALERT_STARTED = 0, ALERT_SIP_LOST, ALERT_SIP_BACK, ALERT_SLOTS };
+
+typedef struct {
+    bool active;
+    char text[200];
+    uint32_t seq;            /* the queued attempt we are waiting on; 0 = none in flight */
+    int attempts;
+    uint64_t retry_at_ms;
+} alert_slot_t;
+
+typedef struct {
+    bool enabled;
+    char path[200];
+    health_file_t f;
+    sip_watch_t watch;
+    uint64_t next_write_ms;
+    bool dirty;
+    alert_slot_t alert[ALERT_SLOTS];
+} health_ctx_t;
+
+static health_ctx_t g_health;
+
+static void alert_try(alert_slot_t *a, tg_bot_t *bot, uint64_t now) {
+    a->attempts++;
+    a->seq = tg_notify_text(bot, a->text);
+    a->retry_at_ms = now + ALERT_RETRY_MS;
+}
+
+static void alert_arm(alert_slot_t *a, tg_bot_t *bot, const char *text) {
+    memset(a, 0, sizeof(*a));
+    a->active = true;
+    str_lcpy(a->text, text, sizeof(a->text));
+    alert_try(a, bot, now_ms());
+}
+
+/* Called every loop: notices when an attempt was delivered or failed, and retries. */
+static void alert_poll(int slot, tg_bot_t *bot, uint64_t now) {
+    alert_slot_t *a = &g_health.alert[slot];
+    if (!a->active) return;
+    if (a->seq) {
+        int st = tg_alert_status(bot, a->seq);
+        if (st == 0) return;
+        a->seq = 0;
+        if (st > 0) {
+            a->active = false;
+            /* Only now may the heartbeat tell the watchdog that we already told you. */
+            if (slot == ALERT_SIP_LOST) {
+                g_health.f.sip_alerted = 1;
+                g_health.dirty = true;
+            }
+            return;
+        }
+        static log_rl_t rl;
+        LOG_RL(LOG_WARN, &rl, 600000, LT_TG, "Telegram alert not delivered; will retry");
+    }
+    if (a->attempts >= ALERT_MAX_ATTEMPTS) { a->active = false; return; }
+    if (now >= a->retry_at_ms) alert_try(a, bot, now);
+}
+
+static void health_flush(void) {
+    g_health.f.ts = health_now_s();
+    if (!health_write(g_health.path, &g_health.f)) {
+        static log_rl_t rl;
+        LOG_RL(LOG_WARN, &rl, 600000, LT_CALL, "Cannot write status file %s", g_health.path);
+    }
+    g_health.dirty = false;
+    g_health.next_write_ms = now_ms() + (uint64_t)HEALTH_WRITE_SECS * 1000ULL;
+}
+
+/* Router uptime in minutes from /proc/uptime, or -1. */
+static long router_uptime_min(void) {
+    FILE *fp = fopen("/proc/uptime", "r");
+    if (!fp) return -1;
+    double up = -1;
+    if (fscanf(fp, "%lf", &up) != 1) up = -1;
+    fclose(fp);
+    return up < 0 ? -1 : (long)(up / 60.0);
+}
+
+static void health_start(const screener_config_t *cfg, tg_bot_t *bot) {
+    str_lcpy(g_health.path, cfg->status_file, sizeof(g_health.path));
+    health_file_t prev;
+    bool had_prev = health_read(g_health.path, &prev);
+    /* "running" with a different pid means the last process never got to say goodbye */
+    bool crashed = had_prev && strcmp(prev.state, "running") == 0 && prev.pid != (long)getpid();
+
+    memset(&g_health.f, 0, sizeof(g_health.f));
+    long now = health_now_s();
+    g_health.f.pid = (long)getpid();
+    g_health.f.start_ts = now;
+    str_lcpy(g_health.f.state, "running", sizeof(g_health.f.state));
+    str_lcpy(g_health.f.sip, "unregistered", sizeof(g_health.f.sip));
+    g_health.f.sip_since = now;
+    sip_watch_init(&g_health.watch, now_ms());
+    g_health.enabled = true;
+    health_flush();
+
+    if (bot) {
+        char msg[200];
+        long up = router_uptime_min();
+        int n = snprintf(msg, sizeof(msg), "%s", crashed
+                         ? "\xE2\x9A\xA0\xEF\xB8\x8F Screener restarted after an unexpected exit (crash or kill)."
+                         : "\xE2\x96\xB6\xEF\xB8\x8F Screener started.");
+        if (up >= 0 && n > 0 && (size_t)n < sizeof(msg)) snprintf(msg + n, sizeof(msg) - (size_t)n, " Router up for %ld min.", up);
+        alert_arm(&g_health.alert[ALERT_STARTED], bot, msg);
+    }
+}
+
+static void health_tick(const screener_config_t *cfg, sip_ctx_t *sip, tg_bot_t *bot) {
+    if (!g_health.enabled) return;
+    uint64_t now = now_ms();
+    bool reg = sip_is_registered(sip);
+
+    uint64_t outage_ms = 0;
+    sipw_event_t ev = sip_watch_update(&g_health.watch, reg, now,
+                                       (uint64_t)cfg->alert_sip_after_s * 1000ULL, &outage_ms);
+    if (ev == SIPW_LOST) {
+        LOGW(LT_SIP, "SIP has not been registered for %llu min", (unsigned long long)(outage_ms / 60000ULL));
+        if (bot) {
+            char msg[200];
+            snprintf(msg, sizeof(msg),
+                     "\xE2\x9A\xA0\xEF\xB8\x8F SIP registration lost %llu min ago. Calls are not being screened. Still retrying.",
+                     (unsigned long long)(outage_ms / 60000ULL));
+            alert_arm(&g_health.alert[ALERT_SIP_LOST], bot, msg);
+        }
+    } else if (ev == SIPW_RECOVERED) {
+        LOGI(LT_SIP, "SIP registered again after %llu min", (unsigned long long)(outage_ms / 60000ULL));
+        if (bot) {
+            char msg[120];
+            snprintf(msg, sizeof(msg), "\xE2\x9C\x85 SIP registered again after %llu min. Calls are being screened.",
+                     (unsigned long long)(outage_ms / 60000ULL));
+            alert_arm(&g_health.alert[ALERT_SIP_BACK], bot, msg);
+        }
+        g_health.alert[ALERT_SIP_LOST].active = false; /* an unsent "lost" alert is stale now */
+        g_health.f.sip_alerted = 0;
+        g_health.dirty = true;
+    }
+
+    if (bot) {
+        for (int i = 0; i < ALERT_SLOTS; i++) alert_poll(i, bot, now);
+    }
+
+    bool was_reg = strcmp(g_health.f.sip, "registered") == 0;
+    if (reg != was_reg) {
+        str_lcpy(g_health.f.sip, reg ? "registered" : "unregistered", sizeof(g_health.f.sip));
+        g_health.f.sip_since = health_now_s();
+        g_health.dirty = true;
+    }
+    if (g_health.dirty || now >= g_health.next_write_ms) health_flush();
+}
+
+static void health_note_call(const char *end_reason, bool flagged) {
+    if (!g_health.enabled) return;
+    str_lcpy(g_health.f.last_call_end, end_reason, sizeof(g_health.f.last_call_end));
+    g_health.f.last_call_flagged = flagged ? 1 : 0;
+    g_health.dirty = true;
+}
+
+static void health_stop(void) {
+    if (!g_health.enabled) return;
+    str_lcpy(g_health.f.state, "stopped", sizeof(g_health.f.state));
+    health_flush();
+    g_health.enabled = false;
+}
+
+static int run_heartbeat(const screener_config_t *cfg) {
+    if (!cfg->heartbeat_url[0]) {
+        fprintf(stderr, "HEARTBEAT_URL is not set; nothing to report to (see docs/ALERTS.md)\n");
+        return 2;
+    }
+    health_file_t f;
+    bool have = health_read(cfg->status_file, &f);
+    long now = health_now_s();
+    char detail[160];
+    health_verdict_t v = health_judge(&f, have, have && health_pid_alive(f.pid), now, detail, sizeof(detail));
+
+    char body[640];
+    size_t n = health_build_payload(body, sizeof(body), cfg->heartbeat_name, cfg->heartbeat_key, v, detail, &f, now);
+    if (n == 0) return 1;
+    char resp[256];
+    int status = http_post_json(cfg->heartbeat_url, NULL, body, n, resp, sizeof(resp), NULL, 20000, true, -1);
+    /* Apps Script answers 200 even when it rejects us (wrong key), so read the verdict. */
+    char why[48] = "";
+    bool accepted = status >= 200 && status < 300 && health_reply_accepted(resp, why, sizeof(why));
+    if (accepted) {
+        LOGD(LT_NET, "Heartbeat sent: %s (%s)", health_verdict_name(v), detail);
+        return 0;
+    }
+    if (status >= 200 && status < 300) {
+        LOGW(LT_NET, "Heartbeat was rejected by the watchdog (%s). Check that HEARTBEAT_KEY matches the script's HEARTBEAT_KEY and that HEARTBEAT_URL is the Web app URL",
+             why[0] ? why : "unexpected reply");
+    } else {
+        LOGW(LT_NET, "Heartbeat could not be delivered (http=%d); status was %s", status, health_verdict_name(v));
+    }
+    return 1;
+}
+
 static void print_usage(void) {
     fprintf(stderr,
-            "Usage: airfiber-screener [-c config_path] [-q|-v|-vv] <doctor|echo|run>\n"
+            "Usage: airfiber-screener [-c config_path] [-q|-v|-vv] <doctor|echo|run|heartbeat>\n"
             "  -q       quiet: warnings and errors only\n"
             "  -v       verbose: DEBUG lines for every topic (see LOG_TOPICS)\n"
             "  -vv      like -v plus raw SIP headers (they contain phone numbers)\n"
             "  doctor   Check config, TLS, AMR codec, and greeting WAV\n"
             "  echo     SIP answer + greeting + audio echo test (no AI/Telegram)\n"
-            "  run      Full AI call screener (SIP + AI + Telegram + optional Drive)\n");
+            "  run      Full AI call screener (SIP + AI + Telegram + optional Drive)\n"
+            "  heartbeat  Report health to the outside watcher (run from cron; see docs/ALERTS.md)\n");
 }
 
 static int run_doctor(const screener_config_t *cfg, bool loaded) {
@@ -341,6 +563,7 @@ static void handle_active_call(const screener_config_t *cfg, sip_ctx_t *sip,
             }
         }
         last_loop_ms = now;
+        health_tick(cfg, sip, bot);
         if (now >= deadline_ms) {
             LOGD(LT_CALL, "Call reached max duration (%ds); hanging up", cfg->max_call_seconds);
             str_lcpy(ctx->end_reason, "hard_cap", sizeof(ctx->end_reason));
@@ -398,7 +621,7 @@ static void handle_active_call(const screener_config_t *cfg, sip_ctx_t *sip,
         if (r_idx >= 0 && (pfds[r_idx].revents & POLLIN)) {
             int16_t rx_buf[640];
             int n_samp;
-            while ((n_samp = sip_recv_rtp_pcm(sip, rx_buf, 640)) > 0) {
+            while (!ctx->ai_error && (n_samp = sip_recv_rtp_pcm(sip, rx_buf, 640)) > 0) {
                 if (rec_on) ringbuf_write(&ctx->rx_rec_ring, rx_buf, (size_t)n_samp * sizeof(int16_t));
                 if (greeting_draining && ringbuf_avail(&ctx->tx_ring) == 0) {
                     greeting_draining = false;
@@ -412,7 +635,7 @@ static void handle_active_call(const screener_config_t *cfg, sip_ctx_t *sip,
                             ctx->awaiting_reply = true;
                         }
                         int off = 0;
-                        while (off < n_samp) {
+                        while (off < n_samp && !ctx->ai_error) {
                             size_t space = 800 - ai_batch_len;
                             size_t take = (size_t)(n_samp - off);
                             if (take > space) take = space;
@@ -430,7 +653,7 @@ static void handle_active_call(const screener_config_t *cfg, sip_ctx_t *sip,
             }
         }
 
-        if (ai && ai_batch_len > 0 && now_ms() - last_ai_send_ms >= 100) {
+        if (ai && !ctx->ai_error && ai_batch_len > 0 && now_ms() - last_ai_send_ms >= 100) {
             timed_ai_send(ctx, ai, ai_batch, ai_batch_len);
             ai_batch_len = 0;
             last_ai_send_ms = now_ms();
@@ -510,7 +733,9 @@ finish:
         char line[512];
         stats_format_summary(st, line, sizeof(line));
         bool abnormal = ctx->ai_error || strcmp(ctx->end_reason, "ai_connect_failed") == 0;
-        if (stats_is_flagged(st, abnormal)) {
+        bool flagged = stats_is_flagged(st, abnormal);
+        health_note_call(ctx->end_reason, flagged);
+        if (flagged) {
             LOGW(LT_CALL, "%s", line);
             log_recorder_dump(4096);
         } else {
@@ -574,6 +799,7 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "doctor") == 0) mode = MODE_DOCTOR;
     else if (strcmp(cmd, "echo") == 0) mode = MODE_ECHO;
     else if (strcmp(cmd, "run") == 0) mode = MODE_RUN;
+    else if (strcmp(cmd, "heartbeat") == 0) mode = MODE_HEARTBEAT;
     else {
         print_usage();
         return 2;
@@ -586,6 +812,14 @@ int main(int argc, char **argv) {
     configure_logging(&cfg, verbosity);
     if (mode == MODE_DOCTOR) {
         int rc = run_doctor(&cfg, loaded);
+        config_free(&cfg);
+        tls_global_cleanup();
+        return rc;
+    }
+    log_add_secret(cfg.heartbeat_url);
+    log_add_secret(cfg.heartbeat_key);
+    if (mode == MODE_HEARTBEAT) {
+        int rc = (cfg_path && !loaded) ? 1 : run_heartbeat(&cfg);
         config_free(&cfg);
         tls_global_cleanup();
         return rc;
@@ -645,6 +879,7 @@ int main(int argc, char **argv) {
     }
 
     tg_bot_t *bot = (mode == MODE_RUN) ? tg_start(cfg.telegram_token, cfg.telegram_chat_id) : NULL;
+    if (mode == MODE_RUN) health_start(&cfg, bot);
     LOGI(LT_CALL, "Started in %s mode. Waiting for SIP registration...", cmd);
 
     active_call_ctx_t *pre_ctx = NULL;
@@ -662,6 +897,7 @@ int main(int argc, char **argv) {
         }
 
         sip_event_type_t ev = sip_poll(sip);
+        health_tick(&cfg, sip, bot);
         if (ev == SIP_EV_INCOMING_RINGING) {
             ring_start_ms = now_ms();
             log_recorder_mark();
@@ -694,9 +930,12 @@ int main(int argc, char **argv) {
     }
 
     LOGI(LT_CALL, "Shutting down...");
+    health_stop();
     if (pre_ai) ai_close(pre_ai);
     if (pre_ctx) call_ctx_destroy(pre_ctx);
     if (bot) tg_stop(bot);
+    /* procd gives us about 5 s after SIGTERM; leave room for the rest of the cleanup */
+    if (!drive_wait_idle(3500)) LOGW(LT_NET, "Shutting down while a Drive upload is still running; it is lost");
     sip_destroy(sip);
     free(greeting);
     config_free(&cfg);

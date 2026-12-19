@@ -46,10 +46,21 @@ SSH into your Mi 3C (`root@192.168.2.1`) and check OpenWrt version, free RAM/fla
 cat /etc/openwrt_release
 free -m
 df -h
-opkg list-installed | grep -E 'mbedtls|ca-bundle'
 ```
 
-Make sure `libmbedtls` (pre-installed in OpenWrt) and `ca-bundle` are present (if missing: `opkg update && opkg install libmbedtls ca-bundle`).
+Note the release number: you need it in step 2 to build against the matching SDK. Then check that the mbedTLS library and the CA bundle are installed (both normally come with OpenWrt). The package manager depends on the release:
+
+```sh
+# OpenWrt 25.12 and newer (apk)
+apk list -I | grep -E 'mbedtls|ca-bundle'
+apk update && apk add ca-bundle        # only if ca-bundle is missing
+
+# OpenWrt 24.10 and older (opkg)
+opkg list-installed | grep -E 'mbedtls|ca-bundle'
+opkg update && opkg install libmbedtls ca-bundle   # only if missing
+```
+
+Without a CA bundle every HTTPS connection fails certificate checks.
 
 ### 2. Cross-compile via Docker
 
@@ -60,7 +71,7 @@ cd c
 make openwrt
 ```
 
-*(Set `OPENWRT_TAG=ramips-mt76x8-24.10.0` if your Mi 3C runs OpenWrt 24.10 instead of 23.05.5.)*
+The build targets OpenWrt 25.12 by default. The binary links the router's own mbedTLS library, so the SDK must match your release: if `/etc/openwrt_release` says something else, pass the matching tag, for example `make openwrt OPENWRT_TAG=ramips-mt76x8-24.10.0`.
 
 This produces the stripped MIPS binary at `c/build/openwrt/airfiber-screener`.
 
@@ -130,3 +141,9 @@ logread -e airfiber-screener | grep CALL    # one line per call
 ```
 
 If the AI replies feel slow, or a call goes wrong, start with [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md): it explains each field in the summary line and walks through what to check.
+
+---
+
+## Alerts when something breaks
+
+The screener messages you on Telegram when it (re)starts and when SIP registration is lost or restored. An optional watchdog in your own Google account also reports a dead router, a stopped or frozen screener, and tells you what the problem is. Setup is in [docs/ALERTS.md](docs/ALERTS.md).

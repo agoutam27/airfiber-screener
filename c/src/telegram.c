@@ -12,10 +12,13 @@
 #include <time.h>
 #include <unistd.h>
 
+#define TG_ALERT_SLOTS 8
+
 typedef enum {
     TG_JOB_START = 0,
     TG_JOB_UPDATE,
     TG_JOB_FINISH,
+    TG_JOB_ALERT,
 } tg_job_type_t;
 
 typedef struct tg_job {
@@ -25,6 +28,7 @@ typedef struct tg_job {
     char category[32];
     char *text;
     call_classification_t *cls;
+    uint32_t alert_seq; /* TG_JOB_ALERT: id the caller can ask about */
     struct tg_job *next;
 } tg_job_t;
 
@@ -53,6 +57,10 @@ struct tg_bot {
 
     /* requests made since the last tg_take_stats(); guarded by mu */
     tg_stats_t stats;
+
+    /* Outcome of the most recent alerts (tg_notify_text), indexed by seq % size; guarded by mu */
+    uint32_t alert_next_seq;
+    struct { uint32_t seq; int res; } alert_res[TG_ALERT_SLOTS]; /* res: 0 pending, 1 sent, -1 failed */
 };
 
 static bool tg_api(tg_bot_t *bot, const char *method, const char *json_body,
@@ -145,6 +153,15 @@ static void process_job(tg_bot_t *bot, const tg_job_t *job) {
                            job->call_id);
             tg_api(bot, "editMessageText", sb.data, resp, sizeof(resp), 20000, -1);
         }
+    } else if (job->type == TG_JOB_ALERT) {
+        strbuf_appendf(&sb, "{\"chat_id\":%lld,\"text\":", bot->chat_id);
+        jbuf_append_str(&sb, job->text ? job->text : "");
+        strbuf_append_lit(&sb, "}");
+        bool sent = sb.data && tg_api(bot, "sendMessage", sb.data, resp, sizeof(resp), 20000, -1);
+        pthread_mutex_lock(&bot->mu);
+        if (bot->alert_res[job->alert_seq % TG_ALERT_SLOTS].seq == job->alert_seq)
+            bot->alert_res[job->alert_seq % TG_ALERT_SLOTS].res = sent ? 1 : -1;
+        pthread_mutex_unlock(&bot->mu);
     } else if (job->type == TG_JOB_FINISH) {
         pthread_mutex_lock(&bot->mu);
         long long mid = (strcmp(bot->active_call_id, job->call_id) == 0) ? bot->active_msg_id : 0;
@@ -462,6 +479,32 @@ void tg_notify_finish(tg_bot_t *bot, const char *call_id, const char *caller,
         if (j->cls) *j->cls = *cls;
     }
     enqueue_job(bot, j);
+}
+
+uint32_t tg_notify_text(tg_bot_t *bot, const char *text) {
+    if (!bot || !text) return 0;
+    tg_job_t *j = calloc(1, sizeof(tg_job_t));
+    if (!j) return 0;
+    j->type = TG_JOB_ALERT;
+    j->text = strdup(text);
+    if (!j->text) { free(j); return 0; }
+    pthread_mutex_lock(&bot->mu);
+    uint32_t seq = ++bot->alert_next_seq;
+    if (seq == 0) seq = ++bot->alert_next_seq; /* 0 means "not queued" */
+    bot->alert_res[seq % TG_ALERT_SLOTS].seq = seq;
+    bot->alert_res[seq % TG_ALERT_SLOTS].res = 0;
+    pthread_mutex_unlock(&bot->mu);
+    j->alert_seq = seq;
+    enqueue_job(bot, j);
+    return seq;
+}
+
+int tg_alert_status(tg_bot_t *bot, uint32_t seq) {
+    if (!bot || seq == 0) return -1;
+    pthread_mutex_lock(&bot->mu);
+    int res = bot->alert_res[seq % TG_ALERT_SLOTS].seq == seq ? bot->alert_res[seq % TG_ALERT_SLOTS].res : -1;
+    pthread_mutex_unlock(&bot->mu);
+    return res;
 }
 
 bool tg_take_hangup(tg_bot_t *bot, const char *call_id) {

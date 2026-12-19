@@ -43,6 +43,7 @@ CORE_SRCS = \
 	src/util.c \
 	src/log.c \
 	src/stats.c \
+	src/health.c \
 	src/json.c \
 	src/config.c \
 	$(TLS_SRCS) \
@@ -60,7 +61,7 @@ TEST_WS_BIN = test_ws_rx
 TEST_TG_BIN = test_tg_poll
 # Sanitizers catch use-after-free in ws_poll_recv and friends; set WS_TEST_SAN= to disable.
 WS_TEST_SAN ?= -fsanitize=address,undefined -fno-omit-frame-pointer
-OPENWRT_TAG ?= ramips-mt76x8-23.05.5
+OPENWRT_TAG ?= ramips-mt76x8-25.12.5
 
 .PHONY: all test openwrt clean
 

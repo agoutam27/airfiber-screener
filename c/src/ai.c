@@ -109,6 +109,15 @@ static bool valid_category(const char *cat, bool allow_other_lang) {
     return allow_other_lang && strcmp(cat, "other_language") == 0;
 }
 
+/* Like str_lcpy, but never leaves half a multi-byte character at the end of the copy. */
+static void copy_utf8(char *dst, const char *src, size_t cap) {
+    if (cap == 0) return;
+    size_t n = strlen(src);
+    if (n >= cap) n = utf8_clamp_end(src, cap - 1);
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
 static bool extract_classify(const jval_t *args, call_classification_t *out) {
     if (!args || args->type != JSON_OBJECT) return false;
     const char *cat = json_get_str(args, "category");
@@ -117,16 +126,16 @@ static bool extract_classify(const jval_t *args, call_classification_t *out) {
 
     memset(out, 0, sizeof(*out));
     str_lcpy(out->category, cat, sizeof(out->category));
-    str_lcpy(out->summary, sum, sizeof(out->summary));
+    copy_utf8(out->summary, sum, sizeof(out->summary));
     const char *s;
-    if ((s = json_get_str(args, "caller_name")) != NULL) str_lcpy(out->caller_name, s, sizeof(out->caller_name));
-    if ((s = json_get_str(args, "company")) != NULL)     str_lcpy(out->company, s, sizeof(out->company));
-    if ((s = json_get_str(args, "role")) != NULL)        str_lcpy(out->role, s, sizeof(out->role));
-    if ((s = json_get_str(args, "purpose")) != NULL)     str_lcpy(out->purpose, s, sizeof(out->purpose));
-    if ((s = json_get_str(args, "message")) != NULL)     str_lcpy(out->message, s, sizeof(out->message));
-    if ((s = json_get_str(args, "callback")) != NULL)    str_lcpy(out->callback, s, sizeof(out->callback));
-    if ((s = json_get_str(args, "urgency")) != NULL)     str_lcpy(out->urgency, s, sizeof(out->urgency));
-    if ((s = json_get_str(args, "language")) != NULL)    str_lcpy(out->language, s, sizeof(out->language));
+    if ((s = json_get_str(args, "caller_name")) != NULL) copy_utf8(out->caller_name, s, sizeof(out->caller_name));
+    if ((s = json_get_str(args, "company")) != NULL)     copy_utf8(out->company, s, sizeof(out->company));
+    if ((s = json_get_str(args, "role")) != NULL)        copy_utf8(out->role, s, sizeof(out->role));
+    if ((s = json_get_str(args, "purpose")) != NULL)     copy_utf8(out->purpose, s, sizeof(out->purpose));
+    if ((s = json_get_str(args, "message")) != NULL)     copy_utf8(out->message, s, sizeof(out->message));
+    if ((s = json_get_str(args, "callback")) != NULL)    copy_utf8(out->callback, s, sizeof(out->callback));
+    if ((s = json_get_str(args, "urgency")) != NULL)     copy_utf8(out->urgency, s, sizeof(out->urgency));
+    if ((s = json_get_str(args, "language")) != NULL)    copy_utf8(out->language, s, sizeof(out->language));
     return true;
 }
 
@@ -144,11 +153,15 @@ static bool wait_ws_json(ws_conn_t *ws, int timeout_ms, jval_t **out_doc) {
             if (doc) { *out_doc = doc; return true; }
             return false;
         }
-        if (ws_has_pending(ws)) continue;
+        /*
+         * Always honour the deadline. Buffered bytes may only be half a frame, so do not
+         * spin on them: poll briefly (it returns at once when the socket has more data).
+         */
         int rem = (int)(deadline > now_ms() ? deadline - now_ms() : 0);
         if (rem <= 0) return false;
+        int cap = ws_has_pending(ws) ? 20 : 100;
         struct pollfd pfd = { .fd = ws_fd(ws), .events = POLLIN };
-        poll(&pfd, 1, rem > 100 ? 100 : rem);
+        poll(&pfd, 1, rem > cap ? cap : rem);
     }
 }
 

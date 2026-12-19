@@ -4,6 +4,8 @@ Out of the box the screener is quiet. It prints a couple of lines at startup, on
 
 Nothing here ever writes to flash. Logs live in RAM only.
 
+Looking for alerts when the screener or router goes down? See [ALERTS.md](ALERTS.md).
+
 ## Quick answers
 
 | I want to… | Do this |
@@ -91,7 +93,7 @@ CALL end=completed dur=42.3s cat=spam from=*******210 codec=PCMU ai=openai
 
 | Field | What it tells you |
 |---|---|
-| `end` | Why the call ended: `completed` (AI finished), `caller_or_control_hangup`, `telegram_hangup`, `hard_cap` (hit `MAX_CALL_SECONDS`), `error`, `ai_connect_failed`, `shutdown` |
+| `end` | Why the call ended: `completed` (AI finished), `caller_or_control_hangup`, `telegram_hangup`, `hard_cap` (hit `MAX_CALL_SECONDS`), `error`, `ai_connect_failed`, `ai_send_failed` (the AI link died mid-call), `shutdown` |
 | `dur` | Call length |
 | `cat` | What the AI decided the call was |
 | `from` | Caller number, masked to the last 3 digits |
@@ -179,7 +181,7 @@ Default logs are meant to be safe to paste into an issue:
 Two things do break that, and both are off unless you ask for them:
 
 - **`LOG_TOPICS=...,wire` or `-vv`** prints raw SIP headers. They contain your number and the caller's.
-- **`LOG_TOPICS=...,pii`** prints phone numbers unmasked.
+- **`LOG_TOPICS=...,pii`** prints phone numbers unmasked. While it is on, `DRIVE_UPLOAD_LOGS` does not attach logs to the Drive upload, so the numbers stay on the router.
 
 If you turn those on to debug something, read the log over before you post it.
 

@@ -50,3 +50,12 @@ DRIVE_UPLOAD_LOGS=false
 # Only matters at debug. Pick areas: call,sip,rtp,ai,tg,net,perf (or "all").
 # Add "wire" for raw SIP headers or "pii" for unmasked numbers (both contain personal data).
 #LOG_TOPICS=all
+
+# --- Alerts (optional; see docs/ALERTS.md) ---
+# Telegram message if SIP stays unregistered this many seconds (0 = off).
+#ALERT_SIP_AFTER=300
+# Outside watchdog that notices a dead router / stopped screener. Needs a cron job:
+#   */5 * * * * /usr/bin/airfiber-screener -c /etc/airfiber-screener/screener.conf heartbeat 2>&1 | logger -t screener-heartbeat
+#HEARTBEAT_URL=
+#HEARTBEAT_KEY=
+#HEARTBEAT_NAME=airfiber-screener

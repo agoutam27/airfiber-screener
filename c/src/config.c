@@ -24,6 +24,7 @@ static const char *const config_keys[] = {
     "PROMPT_FILE", "MAX_CALL_SECONDS",
     "DRIVE_WEBHOOK_URL", "DRIVE_UPLOAD_AUDIO", "DRIVE_UPLOAD_LOGS",
     "LOG_LEVEL", "LOG_TOPICS",
+    "ALERT_SIP_AFTER", "HEARTBEAT_URL", "HEARTBEAT_KEY", "HEARTBEAT_NAME", "STATUS_FILE",
 };
 
 static bool is_known_key(const char *k) {
@@ -66,6 +67,11 @@ static void apply_kv(screener_config_t *cfg, const char *k, const char *v) {
     else if (strcmp(k, "DRIVE_UPLOAD_LOGS") == 0) { bool b; if (parse_bool_str(v, &b)) cfg->drive_upload_logs = b; }
     else if (strcmp(k, "LOG_LEVEL") == 0)         str_lcpy(cfg->log_level, v, sizeof(cfg->log_level));
     else if (strcmp(k, "LOG_TOPICS") == 0)        str_lcpy(cfg->log_topics, v, sizeof(cfg->log_topics));
+    else if (strcmp(k, "ALERT_SIP_AFTER") == 0 && *v) cfg->alert_sip_after_s = atoi(v);
+    else if (strcmp(k, "HEARTBEAT_URL") == 0)     str_lcpy(cfg->heartbeat_url, v, sizeof(cfg->heartbeat_url));
+    else if (strcmp(k, "HEARTBEAT_KEY") == 0)     str_lcpy(cfg->heartbeat_key, v, sizeof(cfg->heartbeat_key));
+    else if (strcmp(k, "HEARTBEAT_NAME") == 0 && *v) str_lcpy(cfg->heartbeat_name, v, sizeof(cfg->heartbeat_name));
+    else if (strcmp(k, "STATUS_FILE") == 0 && *v) str_lcpy(cfg->status_file, v, sizeof(cfg->status_file));
 }
 
 void config_init_defaults(screener_config_t *cfg) {
@@ -82,6 +88,9 @@ void config_init_defaults(screener_config_t *cfg) {
     cfg->sip_answer_delay_ms = 2000;
     cfg->greeting_delay_ms = 800;
     cfg->max_call_seconds = 180;
+    cfg->alert_sip_after_s = 300;
+    str_lcpy(cfg->heartbeat_name, "airfiber-screener", sizeof(cfg->heartbeat_name));
+    str_lcpy(cfg->status_file, "/tmp/airfiber-screener.status", sizeof(cfg->status_file));
 }
 
 static char *replace_all(const char *src, const char *needle, const char *repl) {
@@ -211,6 +220,10 @@ bool config_validate(const screener_config_t *cfg, run_mode_t mode, char *err, s
         str_lcpy(err, "PROVIDER must be gemini or openai", err_cap);
         return false;
     }
+    if (cfg->alert_sip_after_s < 0) {
+        str_lcpy(err, "ALERT_SIP_AFTER must be 0 (off) or a number of seconds", err_cap);
+        return false;
+    }
     if (cfg->max_call_seconds <= 0 || cfg->max_call_seconds > 600) {
         str_lcpy(err, "MAX_CALL_SECONDS must be between 1 and 600", err_cap);
         return false;
@@ -226,7 +239,7 @@ bool config_validate(const screener_config_t *cfg, run_mode_t mode, char *err, s
         return false;
     }
 #endif
-    if (mode == MODE_DOCTOR) return true;
+    if (mode == MODE_DOCTOR || mode == MODE_HEARTBEAT) return true;
     if (!cfg->sip_identity[0] || !cfg->sip_registrar[0] || !cfg->sip_username[0] || !cfg->sip_password[0]) {
         str_lcpy(err, "Missing SIP_IDENTITY, SIP_REGISTRAR, SIP_USERNAME, or SIP_PASSWORD", err_cap);
         return false;

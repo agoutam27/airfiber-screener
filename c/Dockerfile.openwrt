@@ -2,9 +2,9 @@
 # Usage:
 #   docker build -f Dockerfile.openwrt -o type=local,dest=build/openwrt .
 # Optional OpenWrt SDK tag override (default 23.05.5):
-#   docker build --build-arg OPENWRT_TAG=ramips-mt76x8-24.10.0 -f Dockerfile.openwrt -o type=local,dest=build/openwrt .
+#   docker build --build-arg OPENWRT_TAG=ramips-mt76x8-25.12.5 -f Dockerfile.openwrt -o type=local,dest=build/openwrt .
 
-ARG OPENWRT_TAG=ramips-mt76x8-23.05.5
+ARG OPENWRT_TAG=ramips-mt76x8-25.12.5
 FROM --platform=linux/amd64 openwrt/sdk:${OPENWRT_TAG} AS builder
 
 USER root
@@ -49,7 +49,7 @@ RUN . /tmp/env.sh && \
         -Wall -Wextra -Werror=implicit-function-declaration \
         -Isrc -I"$TARGET_USR/include" \
         -o /tmp/airfiber-screener \
-        src/util.c src/log.c src/stats.c src/json.c src/config.c src/tls_mbedtls.c \
+        src/util.c src/log.c src/stats.c src/health.c src/json.c src/config.c src/tls_mbedtls.c \
         src/http.c src/ws.c src/audio.c src/sip.c src/ai.c \
         src/telegram.c src/drive.c src/main.c \
         -L"$TARGET_USR/lib" -Wl,--gc-sections -Wl,--as-needed \

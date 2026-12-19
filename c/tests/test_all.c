@@ -2,6 +2,7 @@
 #include "audio.h"
 #include "config.h"
 #include "http.h"
+#include "health.h"
 #include "json.h"
 #include "log.h"
 #include "sip.h"
@@ -10,6 +11,8 @@
 #include "ws.h"
 
 #include <assert.h>
+#include <sys/stat.h>
+#include <dirent.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -510,6 +513,8 @@ static void test_config_log_keys(void) {
         "OWNER_NAME=\n"           /* known key, empty value: not "unknown" */
         "LOG_LEVEL=debug\n"
         "LOG_TOPICS=ai,perf\n"
+        "ALERT_SIP_AFTER=120\n"
+        "HEARTBEAT_URL=https://example.invalid/x\n"
         "FOO_BAR=secretvalue\n"
         "PYTHON_ONLY=1\n";
     assert(write(fd, conf, strlen(conf)) == (ssize_t)strlen(conf));
@@ -519,10 +524,133 @@ static void test_config_log_keys(void) {
     config_load(&cfg, path);
     assert(strcmp(cfg.log_level, "debug") == 0);
     assert(strcmp(cfg.log_topics, "ai,perf") == 0);
+    assert(cfg.alert_sip_after_s == 120);
+    assert(strcmp(cfg.heartbeat_url, "https://example.invalid/x") == 0);
+    assert(strcmp(cfg.heartbeat_name, "airfiber-screener") == 0);
     assert(cfg.unknown_keys == 2);
     assert(strcmp(cfg.first_unknown, "FOO_BAR") == 0);
     config_free(&cfg);
     unlink(path);
+}
+
+/* ---- health / alerts ---- */
+
+static void test_health_file_and_verdicts(void) {
+    char path[] = "/tmp/screener-health-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    close(fd);
+
+    health_file_t w = {0};
+    w.pid = (long)getpid();
+    w.ts = 1000;
+    w.start_ts = 400;
+    strcpy(w.state, "running");
+    strcpy(w.sip, "registered");
+    w.sip_since = 500;
+    strcpy(w.last_call_end, "completed");
+    assert(health_write(path, &w));
+    health_file_t r;
+    assert(health_read(path, &r));
+    assert(r.pid == w.pid && r.ts == 1000 && r.start_ts == 400 && r.sip_since == 500);
+    assert(strcmp(r.state, "running") == 0 && strcmp(r.sip, "registered") == 0);
+    assert(strcmp(r.last_call_end, "completed") == 0);
+    assert(!health_read("/tmp/definitely-not-there-screener", &r));
+
+    /* the usual end reason is 24 characters long and must survive the round trip */
+    strcpy(w.last_call_end, "caller_or_control_hangup");
+    assert(health_write(path, &w));
+    assert(health_read(path, &r) && strcmp(r.last_call_end, "caller_or_control_hangup") == 0);
+
+    /* readable by the cron job even if it runs as another user, and no temp file left behind */
+    struct stat sb;
+    assert(stat(path, &sb) == 0 && (sb.st_mode & 0777) == 0644);
+    DIR *dir = opendir("/tmp");
+    assert(dir);
+    const char *base = strrchr(path, '/') + 1;
+    size_t blen = strlen(base);
+    for (struct dirent *de; (de = readdir(dir)) != NULL;)
+        assert(!(strncmp(de->d_name, base, blen) == 0 && de->d_name[blen] == '.'));
+    closedir(dir);
+    unlink(path);
+
+    /* the watchdog answers 200 even when it refuses us */
+    char why[48];
+    assert(health_reply_accepted("{\"ok\":true}", why, sizeof(why)));
+    assert(!health_reply_accepted("{\"ok\":false,\"error\":\"forbidden\"}", why, sizeof(why)) && strcmp(why, "forbidden") == 0);
+    assert(!health_reply_accepted("<html>sign in</html>", why, sizeof(why)) && why[0] == '\0');
+    assert(!health_reply_accepted("", why, sizeof(why)));
+    assert(!health_reply_accepted(NULL, why, sizeof(why)));
+
+    long t1 = health_now_s();
+    assert(t1 > 0);
+    assert(health_now_s() >= t1);
+
+    char d[160];
+    assert(health_judge(&w, true, true, 1010, d, sizeof(d)) == HEALTH_OK);
+    assert(health_judge(&w, false, false, 1010, d, sizeof(d)) == HEALTH_SERVICE_DOWN);
+    assert(health_judge(&w, true, false, 1010, d, sizeof(d)) == HEALTH_SERVICE_DOWN);
+    assert(strstr(d, "crashed"));
+    health_file_t stopped = w;
+    strcpy(stopped.state, "stopped");
+    assert(health_judge(&stopped, true, true, 1010, d, sizeof(d)) == HEALTH_SERVICE_DOWN);
+    assert(strstr(d, "stopped"));
+    assert(health_judge(&w, true, true, 1000 + HEALTH_STALE_SECS + 1, d, sizeof(d)) == HEALTH_SERVICE_HUNG);
+
+    health_file_t nosip = w;
+    strcpy(nosip.sip, "unregistered");
+    nosip.sip_since = 1000;
+    nosip.ts = 1300;
+    assert(health_judge(&nosip, true, true, 1000 + HEALTH_SIP_GRACE_SECS - 1, d, sizeof(d)) == HEALTH_OK); /* grace */
+    nosip.ts = 1400;
+    assert(health_judge(&nosip, true, true, 1000 + 300, d, sizeof(d)) == HEALTH_SIP_DOWN);
+    assert(strstr(d, "5 min"));
+
+    assert(health_pid_alive((long)getpid()));
+    assert(!health_pid_alive(0));
+
+    char body[640];
+    size_t n = health_build_payload(body, sizeof(body), "mi3c", "k3y", HEALTH_SIP_DOWN, "quote \" test", &nosip, 1500);
+    assert(n > 0 && n == strlen(body));
+    jval_t *doc = json_parse(body, n);
+    assert(doc);
+    assert(strcmp(json_get_str(doc, "status"), "sip_down") == 0);
+    assert(strcmp(json_get_str(doc, "key"), "k3y") == 0);
+    assert(strcmp(json_get_str(doc, "name"), "mi3c") == 0);
+    assert(strcmp(json_get_str(doc, "detail"), "quote \" test") == 0);
+    assert(json_get_int64(doc, "uptime_s", -1) == 1100);
+    json_free(doc);
+    assert(health_build_payload(body, 10, "n", "k", HEALTH_OK, "x", &w, 1) == 0); /* too small */
+}
+
+static void test_sip_watch(void) {
+    sip_watch_t w;
+    uint64_t out = 0;
+    sip_watch_init(&w, 1000);
+    /* registers quickly: no alert, nothing to recover */
+    assert(sip_watch_update(&w, true, 2000, 300000, &out) == SIPW_NONE);
+
+    /* goes down, alert only after the threshold, only once */
+    assert(sip_watch_update(&w, false, 10000, 300000, &out) == SIPW_NONE);
+    assert(sip_watch_update(&w, false, 200000, 300000, &out) == SIPW_NONE);
+    assert(sip_watch_update(&w, false, 310000, 300000, &out) == SIPW_LOST && out == 300000);
+    assert(sip_watch_update(&w, false, 400000, 300000, &out) == SIPW_NONE);
+    /* back: one recovery message with the outage length */
+    assert(sip_watch_update(&w, true, 700000, 300000, &out) == SIPW_RECOVERED && out == 690000);
+    assert(sip_watch_update(&w, true, 710000, 300000, &out) == SIPW_NONE);
+
+    /* a short blip never alerts or "recovers" */
+    assert(sip_watch_update(&w, false, 800000, 300000, &out) == SIPW_NONE);
+    assert(sip_watch_update(&w, true, 830000, 300000, &out) == SIPW_NONE);
+
+    /* never registers at all: alerted from start-up */
+    sip_watch_init(&w, 0);
+    assert(sip_watch_update(&w, false, 299999, 300000, &out) == SIPW_NONE);
+    assert(sip_watch_update(&w, false, 300000, 300000, &out) == SIPW_LOST);
+
+    /* alerts off */
+    sip_watch_init(&w, 0);
+    assert(sip_watch_update(&w, false, 99999999, 0, &out) == SIPW_NONE);
 }
 
 int main(void) {
@@ -543,6 +671,8 @@ int main(void) {
     test_stats_summary();
     test_rtp_sequence_tracking();
     test_config_log_keys();
+    test_health_file_and_verdicts();
+    test_sip_watch();
     printf("All native C unit tests passed.\n");
     return 0;
 }
