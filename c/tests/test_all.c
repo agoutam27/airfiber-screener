@@ -574,6 +574,15 @@ static void test_failover_text_classifier(void) {
     assert(!failover_is_rejection_text(NULL));
 }
 
+static void test_sip_register_reply_timeout(void) {
+    const uint64_t T = SIP_REGISTER_REPLY_TIMEOUT_MS;
+    assert(!sip_register_reply_overdue(false, 0, 10 * T, true));          /* nothing outstanding */
+    assert(!sip_register_reply_overdue(true, 1000, 1000 + T - 1, true));  /* still within the window */
+    assert(sip_register_reply_overdue(true, 1000, 1000 + T, true));       /* answer is overdue */
+    assert(!sip_register_reply_overdue(true, 1000, 1000 + 10 * T, false)); /* never cut a live call */
+    assert(!sip_register_reply_overdue(true, 5000, 1000, true));          /* clock went backwards */
+}
+
 static void test_config_drive_key_and_file_mode(void) {
     char path[] = "/tmp/screener-dk-XXXXXX";
     int fd = mkstemp(path);
@@ -816,6 +825,7 @@ int main(void) {
     test_failover_text_classifier();
     test_config_fallback_and_greetings();
     test_config_drive_key_and_file_mode();
+    test_sip_register_reply_timeout();
     printf("All native C unit tests passed.\n");
     return 0;
 }

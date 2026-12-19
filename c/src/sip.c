@@ -39,6 +39,9 @@ struct sip_ctx {
     int reg_cseq;
     int auth_attempts;
     bool registered;
+    bool reg_awaiting;          /* a REGISTER is out and no final answer has arrived yet */
+    uint64_t reg_sent_ms;
+    uint64_t last_reg_ok_ms;
     uint64_t next_register_ms;
     uint64_t next_keepalive_ms;
     uint64_t last_reconnect_ms;
@@ -341,6 +344,8 @@ static void send_register(sip_ctx_t *ctx, const char *auth_hdr) {
         sip_send_msg(ctx, sb.data, sb.len);
     }
     strbuf_free(&sb);
+    ctx->reg_awaiting = true;
+    ctx->reg_sent_ms = now_ms();
     ctx->next_register_ms = now_ms() + 240000ULL;
 }
 
@@ -669,7 +674,11 @@ static sip_event_type_t handle_sip_message(sip_ctx_t *ctx, const char *hdrs, con
                 }
                 ctx->registered = true;
                 ctx->auth_attempts = 0;
+                ctx->reg_awaiting = false;
                 int exp_s = parse_register_expires(hdrs);
+                LOGD(LT_SIP, "SIP REGISTER refreshed (expires=%ds, %llus since the last one)", exp_s,
+                     ctx->last_reg_ok_ms ? (unsigned long long)((now_ms() - ctx->last_reg_ok_ms) / 1000ULL) : 0ULL);
+                ctx->last_reg_ok_ms = now_ms();
                 int refresh_s = (exp_s * 4) / 5;
                 if (refresh_s < 30) refresh_s = 30;
                 if (refresh_s > 3600) refresh_s = 3600;
@@ -679,6 +688,7 @@ static sip_event_type_t handle_sip_message(sip_ctx_t *ctx, const char *hdrs, con
                 if (ctx->auth_attempts >= 3) {
                     LOGE(LT_SIP, "SIP REGISTER auth rejected %d times; backing off 30s", ctx->auth_attempts);
                     ctx->registered = false;
+                    ctx->reg_awaiting = false;
                     ctx->next_register_ms = now_ms() + 30000ULL;
                     return SIP_EV_ERROR;
                 }
@@ -727,6 +737,7 @@ static sip_event_type_t handle_sip_message(sip_ctx_t *ctx, const char *hdrs, con
             } else if (code >= 400) {
                 LOGE(LT_SIP, "SIP REGISTER failed: %s", first);
                 ctx->registered = false;
+                ctx->reg_awaiting = false;
                 ctx->next_register_ms = now_ms() + 30000ULL;
                 return SIP_EV_ERROR;
             }
@@ -925,6 +936,7 @@ bool sip_start(sip_ctx_t *ctx) {
     tls_close(ctx->tls);
     ctx->tls = NULL;
     ctx->registered = false;
+    ctx->reg_awaiting = false;
     ctx->rx.len = 0;
 
     ctx->tls = tls_connect_ipv4(ctx->proxy_host, ctx->proxy_port, ctx->cfg->sip_verify_server, 10000, -1);
@@ -941,6 +953,9 @@ bool sip_start(sip_ctx_t *ctx) {
 int sip_tls_fd(const sip_ctx_t *ctx) { return ctx && ctx->tls ? tls_fd(ctx->tls) : -1; }
 int sip_rtp_fd(const sip_ctx_t *ctx) { return ctx ? ctx->rtp_fd : -1; }
 bool sip_is_registered(const sip_ctx_t *ctx) { return ctx && ctx->registered; }
+bool sip_register_reply_overdue(bool awaiting, uint64_t sent_ms, uint64_t now, bool call_idle) {
+    return awaiting && call_idle && now >= sent_ms && now - sent_ms >= SIP_REGISTER_REPLY_TIMEOUT_MS;
+}
 bool sip_in_call(const sip_ctx_t *ctx) { return ctx && ctx->call_state != CALL_IDLE; }
 bool sip_has_pending(const sip_ctx_t *ctx) {
     if (!ctx) return false;
@@ -984,6 +999,17 @@ sip_event_type_t sip_poll(sip_ctx_t *ctx) {
             ctx->last_reconnect_ms = now;
             sip_start(ctx);
         }
+        return SIP_EV_NONE;
+    }
+
+    if (sip_register_reply_overdue(ctx->reg_awaiting, ctx->reg_sent_ms, now, ctx->call_state == CALL_IDLE)) {
+        LOGW(LT_SIP, "SIP REGISTER got no reply in %llus; the registration may be stale, reconnecting",
+             (unsigned long long)(SIP_REGISTER_REPLY_TIMEOUT_MS / 1000ULL));
+        tls_close(ctx->tls);
+        ctx->tls = NULL;
+        ctx->registered = false;
+        ctx->reg_awaiting = false;
+        ctx->last_reconnect_ms = now;
         return SIP_EV_NONE;
     }
 

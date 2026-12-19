@@ -52,6 +52,12 @@ bool sip_start(sip_ctx_t *ctx);
 int sip_tls_fd(const sip_ctx_t *ctx);
 int sip_rtp_fd(const sip_ctx_t *ctx);
 bool sip_is_registered(const sip_ctx_t *ctx);
+
+/* A REGISTER that gets no answer this long means the Jio side has stopped talking to us even
+ * though the TCP link may still look fine; the registration is then treated as lost. */
+#define SIP_REGISTER_REPLY_TIMEOUT_MS 20000ULL
+/* True when a REGISTER has been waiting for a reply too long. Never while a call is up. */
+bool sip_register_reply_overdue(bool awaiting, uint64_t sent_ms, uint64_t now_ms, bool call_idle);
 bool sip_in_call(const sip_ctx_t *ctx);
 bool sip_has_pending(const sip_ctx_t *ctx);
 int sip_next_timeout_ms(const sip_ctx_t *ctx);
