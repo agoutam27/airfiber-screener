@@ -636,20 +636,104 @@ static void send_session_refresh_update(sip_ctx_t *ctx) {
     ctx->session_refresh_ms = now_ms() + (uint64_t)(ctx->session_expires_sec / 2) * 1000ULL;
 }
 
-static int parse_register_expires(const char *hdrs) {
+/* A 200 OK to REGISTER lists every binding on the line (for example a phone app's push
+ * registration, which Jio gives about 24 h) as separate Contact entries, either one per header
+ * line or comma-joined. Only the entry that is ours says how long WE are registered, so find it by
+ * our "ip:port" and read the expires= inside that entry only.
+ * Returns the expiry (>= 0), -1 when our entry is not listed, -2 when it is listed without a
+ * usable expires= value. */
+static const char *contact_entry_end(const char *s) {
+    int depth = 0;
+    bool quoted = false;
+    for (; *s; s++) {
+        if (*s == '"') quoted = !quoted;
+        else if (!quoted && *s == '<') depth++;
+        else if (!quoted && *s == '>' && depth > 0) depth--;
+        else if (!quoted && depth == 0 && *s == ',') break;
+    }
+    return s;
+}
+
+static int entry_expires(char *entry) {
+    const char *e = str_casestr(entry, ";expires=");
+    if (!e) return -2;
+    e += 9;
+    if (*e < '0' || *e > '9') return -2;
+    long v = 0;
+    while (*e >= '0' && *e <= '9' && v < 100000000L) v = v * 10 + (*e++ - '0');
+    return (int)v;
+}
+
+int sip_register_own_expires(const char *hdrs, const char *local_ip, int local_port) {
+    if (!hdrs || !local_ip || !local_ip[0]) return -1;
+    char needle[96];
+    snprintf(needle, sizeof(needle), "%s:%d", local_ip, local_port);
+    size_t nlen = strlen(needle);
+    const char *p = hdrs;
+    while (*p) {
+        const char *eol = strstr(p, "\r\n");
+        size_t llen = eol ? (size_t)(eol - p) : strlen(p);
+        size_t hn = 0;
+        if (llen > 8 && str_ncasecmp(p, "Contact:", 8) == 0) hn = 8;
+        else if (llen > 2 && str_ncasecmp(p, "m:", 2) == 0) hn = 2;
+        if (hn) {
+            char *line = malloc(llen - hn + 1);
+            if (!line) return -1;
+            memcpy(line, p + hn, llen - hn);
+            line[llen - hn] = '\0';
+            char *entry = line;
+            while (*entry) {
+                const char *end = contact_entry_end(entry);
+                char saved = *end;
+                *(char *)end = '\0';
+                for (const char *q = entry; (q = strstr(q, needle)) != NULL; q++) {
+                    char before = q > entry ? q[-1] : '\0';
+                    char after = q[nlen];
+                    if ((before == '@' || before == ':') &&
+                        (after == ';' || after == '>' || after == ',' || after == ' ' || after == '\0')) {
+                        int r = entry_expires(entry);
+                        free(line);
+                        return r;
+                    }
+                }
+                *(char *)end = saved;
+                if (!saved) break;
+                entry = (char *)end + 1;
+            }
+            free(line);
+        }
+        if (!eol) break;
+        p = eol + 2;
+    }
+    return -1;
+}
+
+int sip_register_refresh_seconds(int granted_s) {
+    if (granted_s > 86400) granted_s = 86400;
+    int r = (granted_s * 4) / 5;
+    if (r > SIP_REGISTER_REFRESH_MAX_S) r = SIP_REGISTER_REFRESH_MAX_S;
+    if (r < 10) r = 10;
+    return r;
+}
+
+/* Seconds the registrar granted us. *gone is set when our own binding says expires=0: the registrar
+ * has removed us, so the caller must not treat us as registered. */
+static int parse_register_expires(sip_ctx_t *ctx, const char *hdrs, bool *gone) {
+    *gone = false;
+    int own = sip_register_own_expires(hdrs, ctx->local_ip, ctx->local_port);
+    if (own == 0) {
+        *gone = true;
+        return 300;
+    }
+    if (own > 0) return own > 86400 ? 86400 : own;
     char exp_str[64] = {0};
     if (extract_header(hdrs, "Expires", exp_str, sizeof(exp_str))) {
         int e = atoi(exp_str);
-        if (e > 0) return e;
+        if (e > 0) return e > 86400 ? 86400 : e;
     }
-    char c_str[256] = {0};
-    if (extract_header(hdrs, "Contact", c_str, sizeof(c_str))) {
-        const char *p = str_casestr(c_str, "expires=");
-        if (p) {
-            int e = atoi(p + 8);
-            if (e > 0) return e;
-        }
-    }
+    { static log_rl_t rl; LOG_RL(LOG_WARN, &rl, 600000, LT_SIP,
+          "SIP 200 OK to REGISTER %s; assuming the 300 s we asked for",
+          own == -2 ? "lists our binding without a usable expires=" : "does not list our own binding"); }
     return 300;
 }
 
@@ -669,19 +753,24 @@ static sip_event_type_t handle_sip_message(sip_ctx_t *ctx, const char *hdrs, con
         extract_header(hdrs, "CSeq", cseq, sizeof(cseq));
         if (str_casestr(cseq, "REGISTER")) {
             if (code == 200) {
+                bool gone = false;
+                int exp_s = parse_register_expires(ctx, hdrs, &gone);
+                ctx->reg_awaiting = false;
+                if (gone) {
+                    LOGW(LT_SIP, "SIP REGISTER 200 OK says our own binding has expires=0 (removed); retrying in 30s");
+                    ctx->registered = false;
+                    ctx->next_register_ms = now_ms() + 30000ULL;
+                    return SIP_EV_ERROR;
+                }
                 if (!ctx->registered) {
                     LOGI(LT_SIP, "SIP REGISTERED (200 OK). Ready for incoming calls.");
                 }
                 ctx->registered = true;
                 ctx->auth_attempts = 0;
-                ctx->reg_awaiting = false;
-                int exp_s = parse_register_expires(hdrs);
                 LOGD(LT_SIP, "SIP REGISTER refreshed (expires=%ds, %llus since the last one)", exp_s,
                      ctx->last_reg_ok_ms ? (unsigned long long)((now_ms() - ctx->last_reg_ok_ms) / 1000ULL) : 0ULL);
                 ctx->last_reg_ok_ms = now_ms();
-                int refresh_s = (exp_s * 4) / 5;
-                if (refresh_s < 30) refresh_s = 30;
-                if (refresh_s > 3600) refresh_s = 3600;
+                int refresh_s = sip_register_refresh_seconds(exp_s);
                 ctx->next_register_ms = now_ms() + (uint64_t)refresh_s * 1000ULL;
                 return SIP_EV_REGISTERED;
             } else if (code == 401 || code == 407) {
@@ -971,6 +1060,10 @@ int sip_next_timeout_ms(const sip_ctx_t *ctx) {
         return due > now ? (int)(due - now) : 0;
     }
     uint64_t soonest = ctx->next_keepalive_ms < ctx->next_register_ms ? ctx->next_keepalive_ms : ctx->next_register_ms;
+    if (ctx->reg_awaiting) {
+        uint64_t deadline = ctx->reg_sent_ms + SIP_REGISTER_REPLY_TIMEOUT_MS;
+        if (deadline < soonest) soonest = deadline;
+    }
     if (ctx->call_state == CALL_RINGING && ctx->answer_at_ms < soonest) soonest = ctx->answer_at_ms;
     if (ctx->call_state == CALL_ACTIVE && ctx->session_refresh_ms > 0 && ctx->session_refresh_ms < soonest) {
         soonest = ctx->session_refresh_ms;

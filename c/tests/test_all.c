@@ -574,6 +574,57 @@ static void test_failover_text_classifier(void) {
     assert(!failover_is_rejection_text(NULL));
 }
 
+static void test_sip_register_own_expires(void) {
+    /* Shape of a real answer: a phone app's push binding comes FIRST with a ~day-long expiry,
+     * ours second with the 300 s we asked for. Reading the first one was the bug. */
+    const char *two =
+        "SIP/2.0 200 OK\r\n"
+        "Contact: <sip:+910000000000@192.168.31.10:5061;pn-provider=apns;transport=tls>"
+        ";+sip.instance=\"<00000000-0000-1000-8000-AAAAAAAAAAAA>\";reg-id=1;video;q=0.5;expires=76067\r\n"
+        "Contact: <sip:+910000000000@192.168.31.252:33940;transport=TLS;ob>"
+        ";+sip.instance=\"<00000000-0000-1000-8000-000000000001>\";reg-id=1;expires=300\r\n"
+        "CSeq: 2 REGISTER\r\n";
+    assert(sip_register_own_expires(two, "192.168.31.252", 33940) == 300);
+    assert(sip_register_own_expires(two, "192.168.31.10", 5061) == 76067);
+    assert(sip_register_own_expires(two, "192.168.31.252", 3394) == -1);   /* port prefix must not match */
+    assert(sip_register_own_expires(two, "192.168.31.252", 40000) == -1);  /* ours is not listed */
+    assert(sip_register_own_expires("SIP/2.0 200 OK\r\nContact: <sip:x@192.168.31.252:33940;ob>\r\n",
+                                    "192.168.31.252", 33940) == -2);        /* listed, no expires= */
+    assert(sip_register_own_expires(NULL, "1.2.3.4", 1) == -1);
+
+    /* Comma-joined bindings on one line: take ours, not the neighbour's. */
+    const char *joined =
+        "Contact: <sip:a@192.168.31.10:5061;transport=tls>;q=0.5;expires=76067, "
+        "<sip:a@192.168.31.252:33940;transport=TLS;ob>;expires=300\r\n";
+    assert(sip_register_own_expires(joined, "192.168.31.252", 33940) == 300);
+    assert(sip_register_own_expires(joined, "192.168.31.10", 5061) == 76067);
+    /* Our binding removed, junk value, mixed case, compact header name. */
+    assert(sip_register_own_expires("Contact: <sip:a@192.168.31.252:33940;ob>;expires=0\r\n", "192.168.31.252", 33940) == 0);
+    assert(sip_register_own_expires("Contact: <sip:a@192.168.31.252:33940;ob>;expires=abc\r\n", "192.168.31.252", 33940) == -2);
+    assert(sip_register_own_expires("Contact: <sip:a@192.168.31.252:33940;ob>;EXPIRES=120\r\n", "192.168.31.252", 33940) == 120);
+    assert(sip_register_own_expires("m: <sip:a@192.168.31.252:33940;ob>;expires=90\r\n", "192.168.31.252", 33940) == 90);
+    /* A longer address that merely ends with ours must not match. */
+    assert(sip_register_own_expires("Contact: <sip:a@192.168.31.252:33940;ob>;expires=300\r\n", "2.168.31.252", 33940) == -1);
+    /* A very long Contact line must not lose a trailing expires=. */
+    {
+        char big[3000];
+        int n = snprintf(big, sizeof(big), "Contact: <sip:a@192.168.31.252:33940;ob>;x=");
+        for (int i = 0; i < 1500; i++) big[n++] = 'a';
+        n += snprintf(big + n, sizeof(big) - (size_t)n, ";expires=240\r\n");
+        assert(sip_register_own_expires(big, "192.168.31.252", 33940) == 240);
+    }
+}
+
+static void test_sip_register_refresh_seconds(void) {
+    assert(sip_register_refresh_seconds(300) == 240);                 /* what Jio grants us */
+    assert(sip_register_refresh_seconds(76067) == 240); /* a day-long grant must not stretch it */
+    assert(sip_register_refresh_seconds(2000000000) == 240); /* no overflow */
+    assert(sip_register_refresh_seconds(120) == 96);                  /* shorter grants are respected */
+    assert(sip_register_refresh_seconds(20) == 16);                   /* the old 30 s floor was past expiry */
+    assert(sip_register_refresh_seconds(1) == 10 && sip_register_refresh_seconds(0) == 10 &&
+           sip_register_refresh_seconds(-5) == 10);                   /* never a busy loop */
+}
+
 static void test_sip_register_reply_timeout(void) {
     const uint64_t T = SIP_REGISTER_REPLY_TIMEOUT_MS;
     assert(!sip_register_reply_overdue(false, 0, 10 * T, true));          /* nothing outstanding */
@@ -826,6 +877,8 @@ int main(void) {
     test_config_fallback_and_greetings();
     test_config_drive_key_and_file_mode();
     test_sip_register_reply_timeout();
+    test_sip_register_own_expires();
+    test_sip_register_refresh_seconds();
     printf("All native C unit tests passed.\n");
     return 0;
 }

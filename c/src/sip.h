@@ -53,6 +53,16 @@ int sip_tls_fd(const sip_ctx_t *ctx);
 int sip_rtp_fd(const sip_ctx_t *ctx);
 bool sip_is_registered(const sip_ctx_t *ctx);
 
+/* Never wait longer than this between REGISTER refreshes, whatever the server grants: each refresh
+ * is also our proof that the proxy still routes to us, so it bounds how long a silent loss lasts. */
+#define SIP_REGISTER_REFRESH_MAX_S 240
+/* Expiry of OUR binding in a REGISTER 200 OK that lists several Contacts; -1 = not listed,
+ * -2 = listed without expires=. */
+int sip_register_own_expires(const char *hdrs, const char *local_ip, int local_port);
+/* Seconds to wait before refreshing a registration the server granted for `granted_s` seconds:
+ * 80% of it, never more than SIP_REGISTER_REFRESH_MAX_S and never a busy loop (10 s floor). */
+int sip_register_refresh_seconds(int granted_s);
+
 /* A REGISTER that gets no answer this long means the Jio side has stopped talking to us even
  * though the TCP link may still look fine; the registration is then treated as lost. */
 #define SIP_REGISTER_REPLY_TIMEOUT_MS 20000ULL
