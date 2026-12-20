@@ -7,6 +7,8 @@ import json
 import struct
 from urllib.parse import quote
 
+from .failover import ProviderRejected, is_rejection_text
+
 # Structured fields saved to call.json and shown on the Telegram card, in order.
 # Values are free text written in English so the owner can scan them quickly.
 DETAIL_FIELDS = {
@@ -132,6 +134,16 @@ class Upsample16To24:
         return struct.pack('<' + 'h'*len(out), *out)
 
 
+def openai_failure(event, default):
+    """Turn an OpenAI error event into an exception. Only the verdict (refused or not) is kept: the
+    provider's own text can hold credentials and never reaches logs or call.json."""
+    response = event.get('response')
+    detail = event.get('error') or (response.get('status_details') if isinstance(response, dict) else None)
+    if is_rejection_text(json.dumps(detail, default=str)):
+        return ProviderRejected('OpenAI refused the session (quota, key or limit)')
+    return RuntimeError(default)
+
+
 class OpenAIRealtimeAI:
     def __init__(self, config):
         self.config = config
@@ -162,7 +174,7 @@ class OpenAIRealtimeAI:
                 while True:
                     event = json.loads(await self.ws.recv())
                     if event["type"] == "error":
-                        raise RuntimeError("OpenAI rejected session configuration")
+                        raise openai_failure(event, "OpenAI rejected session configuration")
                     if event["type"] == "session.updated":
                         break
         except BaseException:
@@ -206,8 +218,8 @@ class OpenAIRealtimeAI:
                 yield {"type": "tool", "name": ev["name"], "id": ev["call_id"], "args": json.loads(ev["arguments"])}
             elif kind == "response.done":
                 if ev.get("response", {}).get("status") == "failed":
-                    raise RuntimeError("OpenAI response failed")
+                    raise openai_failure(ev, "OpenAI response failed")
                 yield {"type": "turn_complete"}
             elif kind == "error":
-                raise RuntimeError("OpenAI realtime error")
+                raise openai_failure(ev, "OpenAI realtime error")
         raise ConnectionError("OpenAI stream closed")

@@ -52,6 +52,10 @@ class TelegramBot:
         # Plain text: callers cannot inject Telegram markup. Preserve newest transcript.
         return heading + ("\n\n" + transcript[-(4096 - len(heading) - 2):] if transcript else "")
 
+    async def send_alert(self, text: str):
+        """A plain message to the owner. Raises TelegramError when it was not delivered."""
+        await self._api("sendMessage", {"chat_id": self.chat_id, "text": text[:4096]})
+
     async def start_call(self, call_id: str, caller: str) -> int:
         result = await self._api("sendMessage", {
             "chat_id": self.chat_id, "text": self._text(caller),

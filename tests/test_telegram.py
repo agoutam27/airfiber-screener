@@ -61,6 +61,17 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Caller name: Priya", text)
         self.assertIn("Role: Staff Engineer", text)
 
+    async def test_alert_is_a_plain_message_and_failure_is_raised(self):
+        await self.bot.send_alert("⚠️ SIP registration lost 5 min ago.")
+        body = json.loads(self.requests[-1].content)
+        self.assertEqual((body["chat_id"], body["text"]), (123, "⚠️ SIP registration lost 5 min ago."))
+        self.assertNotIn("reply_markup", body)
+        self.assertTrue(self.requests[-1].url.path.endswith("sendMessage"))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(
+                lambda r: httpx.Response(200, json={"ok": False, "error_code": 400}))) as client:
+            with self.assertRaises(TelegramError):
+                await TelegramBot("secret", 123, client=client).send_alert("x")
+
     async def test_token_is_not_exposed_in_transport_error(self):
         async def fail(request):
             raise httpx.ConnectError(str(request.url), request=request)

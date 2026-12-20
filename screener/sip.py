@@ -142,6 +142,8 @@ class SipPhone:
         self.tasks = set()
         self.poll_task = None
         self.retired = []
+        # True while the registrar holds our registration; the health monitor watches this.
+        self.registered = False
 
     async def start(self, on_call):
         self.pj = pj = importlib.import_module('pjsua2')
@@ -214,7 +216,8 @@ class SipPhone:
             def onRegState(self, prm):
                 info = self.getInfo()
                 log = logging.getLogger(__name__)
-                if info.regIsActive and info.regStatus == 200:
+                phone.registered = bool(info.regIsActive and info.regStatus == 200)
+                if phone.registered:
                     log.info('SIP REGISTERED (200 OK). Ready for incoming calls.')
                 else:
                     # Also fires on normal unregister at shutdown.

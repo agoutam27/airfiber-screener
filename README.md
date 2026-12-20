@@ -104,15 +104,19 @@ Wait for `SIP REGISTERED (200 OK)`. Call your landline and watch the live transc
 | `screener mic` | Talk to the AI locally via Mac mic/speakers |
 | `screener echo` | Live SIP test: plays `GREETING` and echoes caller audio (no AI needed) |
 | `screener run` | Full AI call screener with SIP + Telegram |
+| `screener heartbeat` | Report health to the outside watchdog; run from cron (see [docs/alerts.md](docs/alerts.md)) |
 
 Key `.env` options:
 
 - **Switch AI provider:** set `PROVIDER=gemini` (`GEMINI_MODEL=gemini-live-1`, `GEMINI_VOICE=en-in-csagent-1`) or `PROVIDER=openai` (`OPENAI_MODEL=gpt-realtime-2`, `OPENAI_VOICE=cedar`). Tip: generate `GREETING` with the same AI voice so the pickup `"Hello?"` matches the rest of the call.
+- **AI fallback:** `FALLBACK_PROVIDER=openai` (the other one) switches calls to it when the main provider refuses us (quota, key, limit) and retries the main one after `FALLBACK_RETRY_MINUTES=180`. `GREETING_GEMINI` / `GREETING_OPENAI` give each provider its own greeting recording. Details in [docs/alerts.md](docs/alerts.md).
+- **Alerts & watchdog:** the screener messages you on Telegram when it starts, restarts after a crash, loses SIP for `ALERT_SIP_AFTER=300` seconds, or switches provider; `HEARTBEAT_URL` / `HEARTBEAT_KEY` add an outside watchdog that also reports a dead or frozen screener. Setup in [docs/alerts.md](docs/alerts.md).
 - **Timing & call cap:** `SIP_ANSWER_DELAY=2.0` (sends `180 Ringing` before answering — required by JioFiber), `GREETING_DELAY=0.8` (brief pause before speaking), `MAX_CALL_SECONDS=180` (up to `600`).
 - **Call forwarding (optional):** point your mobile's busy/unanswered call forwarding to your Jio landline number while testing, and cancel forwarding when done.
 - **Local recordings:** every call writes `call.json`, stereo `call.wav` (caller + assistant), and mono `call.ogg` under `results/<call-id>/` (gitignored).
 
 ## More docs
 
+- [Telegram alerts, watchdog & AI fallback](docs/alerts.md)
 - [SIP build & stock `pjsua` details](docs/sip.md)
 - [Hardware verification checklist & test scripts](docs/gates.md)
