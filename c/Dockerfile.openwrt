@@ -8,7 +8,12 @@ ARG OPENWRT_TAG=ramips-mt76x8-25.12.5
 FROM --platform=linux/amd64 openwrt/sdk:${OPENWRT_TAG} AS builder
 
 USER root
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# The SDK image is Debian 11 (bullseye), which Debian has retired from deb.debian.org (its
+# security repo now 404s). Its packages live on archive.debian.org, whose Release files have
+# expired, hence Check-Valid-Until=false. Package signatures are still verified.
+RUN sed -i 's|http://deb.debian.org|http://archive.debian.org|g' /etc/apt/sources.list && \
+    apt-get -o Acquire::Check-Valid-Until=false update && \
+    apt-get -o Acquire::Check-Valid-Until=false install -y --no-install-recommends \
     build-essential autoconf automake libtool curl ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 
