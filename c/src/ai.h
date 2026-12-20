@@ -2,6 +2,7 @@
 #define SCREENER_AI_H
 
 #include "config.h"
+#include "json.h"
 #include "util.h"
 #include <stdbool.h>
 #include <stddef.h>
@@ -56,6 +57,8 @@ const ai_stats_t *ai_get_stats(const ai_client_t *ai);
 void ai_close(ai_client_t *ai);
 
 /* Exposed for unit tests */
+/* Text for an OpenAI "response.done" with status "failed": keeps the error type/code so the breaker can read it. */
+void ai_openai_failure_text(const jval_t *response, char *out, size_t cap);
 bool ai_build_setup_json(const screener_config_t *cfg, strbuf_t *out);
 bool ai_build_setup_json_for(const screener_config_t *cfg, const char *provider, strbuf_t *out);
 

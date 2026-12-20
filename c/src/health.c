@@ -100,6 +100,11 @@ health_verdict_t health_judge(const health_file_t *f, bool file_ok, bool pid_ali
         snprintf(detail, cap, "the process is gone (crashed or killed)");
         return HEALTH_SERVICE_DOWN;
     }
+    if (f->ts > now || f->sip_since > now) {
+        /* The clock restarts at boot, so a file dated in the future is from before one (and its pid was reused). */
+        snprintf(detail, cap, "the status file is from before the last restart; the service is not running");
+        return HEALTH_SERVICE_DOWN;
+    }
     if (now - f->ts > HEALTH_STALE_SECS) {
         snprintf(detail, cap, "no activity for %ld s; the process is alive but not responding", now - f->ts);
         return HEALTH_SERVICE_HUNG;

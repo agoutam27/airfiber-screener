@@ -206,8 +206,8 @@ ai_client_t *ai_connect_as(const screener_config_t *cfg, const char *provider, c
         ws = ws_connect_status(url, NULL, connect_ms, &http);
     }
     if (!ws) {
-        /* 4xx (bad key, quota, forbidden) is the provider saying no; 5xx or nothing is a bad moment */
-        if (why && http >= 400 && http < 500) *why = AI_FAIL_REJECTED;
+        /* 4xx (bad key, quota, forbidden) is the provider saying no; 5xx, 408/409/499 or nothing is a bad moment */
+        if (why && failover_http_is_rejection(http)) *why = AI_FAIL_REJECTED;
         return NULL;
     }
 
@@ -374,6 +374,15 @@ static void handle_tool_call(ai_client_t *ai, const char *id, const char *name, 
     strbuf_free(&sb);
 }
 
+void ai_openai_failure_text(const jval_t *response, char *out, size_t cap) {
+    const jval_t *e = json_get(json_get(response, "status_details"), "error");
+    const char *type = json_get_str(e, "type");
+    const char *code = json_get_str(e, "code");
+    const char *msg = json_get_str(e, "message");
+    snprintf(out, cap, "OpenAI response failed (type=%s code=%s%s%s)", type ? type : "", code ? code : "",
+             msg ? " message=" : "", msg ? msg : "");
+}
+
 static void handle_openai_msg(ai_client_t *ai, const jval_t *doc) {
     const char *kind = json_get_str(doc, "type");
     if (!kind) return;
@@ -415,7 +424,9 @@ static void handle_openai_msg(ai_client_t *ai, const jval_t *doc) {
         const jval_t *resp = json_get(doc, "response");
         const char *st = json_get_str(resp, "status");
         if (st && strcmp(st, "failed") == 0) {
-            if (ai->cbs.on_error) ai->cbs.on_error(ai->ud, "OpenAI response failed");
+            char why[160];
+            ai_openai_failure_text(resp, why, sizeof(why));
+            if (ai->cbs.on_error) ai->cbs.on_error(ai->ud, why);
         } else if (ai->cbs.on_turn_complete) {
             ai->cbs.on_turn_complete(ai->ud);
         }

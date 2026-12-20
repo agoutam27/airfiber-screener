@@ -572,6 +572,83 @@ static void test_failover_text_classifier(void) {
     assert(!failover_is_rejection_text("Gemini requested reconnection"));
     assert(!failover_is_rejection_text(""));
     assert(!failover_is_rejection_text(NULL));
+    /* transient timeouts say "exceeded" too, but are not a refusal */
+    assert(!failover_is_rejection_text("deadline exceeded"));
+    assert(!failover_is_rejection_text("Timeout exceeded while waiting for the model"));
+    assert(failover_is_rejection_text("You exceeded your current quota"));
+}
+
+static void test_failover_retry_needs_first_audio(void) {
+    const uint64_t cd = 180ULL * 60000ULL;
+    failover_t f;
+    failover_init(&f);
+    assert(failover_trip(&f, 1000, cd)); /* quota ran out: the owner got "refused" */
+
+    /* cool-down over, the retry connects, then the provider refuses the first request */
+    uint64_t t_retry = 1000 + cd;
+    assert(failover_primary_ok(&f, t_retry));
+    assert(failover_primary_connected(&f));       /* the call is on probation ... */
+    assert(f.tripped);                            /* ... and connecting alone must not clear the breaker */
+    assert(!failover_trip(&f, t_retry + 2000, cd)); /* late refusal: not a new trip, so no alert */
+    assert(f.tripped && f.retry_at_ms == t_retry + 2000 + cd); /* full new cool-down */
+    assert(!failover_primary_ok(&f, t_retry + 2000 + cd - 1));
+
+    /* next retry connects and does speak: now it is back, once */
+    uint64_t t2 = t_retry + 2000 + cd;
+    assert(failover_primary_ok(&f, t2));
+    assert(failover_primary_connected(&f));
+    assert(failover_primary_spoke(&f));
+    assert(!f.tripped);
+    assert(!failover_primary_spoke(&f));          /* a healthy provider is not news on every call */
+    assert(!failover_primary_connected(&f));      /* not tripped: no probation */
+}
+
+static void test_failover_post_call_decision(void) {
+    /* normal call: only a refusal-like message, and only before the provider spoke */
+    assert(failover_should_trip_after_call(false, true, false, "insufficient_quota"));
+    assert(!failover_should_trip_after_call(false, true, false, "AI WebSocket closed"));
+    assert(!failover_should_trip_after_call(false, true, false, ""));
+    assert(!failover_should_trip_after_call(false, true, true, "insufficient_quota")); /* it spoke first */
+    assert(!failover_should_trip_after_call(false, false, false, "insufficient_quota")); /* no error */
+    /* retry of a tripped provider: any error before it spoke renews the cool-down, wording unknown or not */
+    assert(failover_should_trip_after_call(true, true, false, "some wording we never saw"));
+    assert(failover_should_trip_after_call(true, true, false, ""));
+    assert(!failover_should_trip_after_call(true, true, true, "some wording we never saw")); /* it did speak */
+    assert(!failover_should_trip_after_call(true, false, false, "")); /* caller hung up quietly */
+}
+
+static void test_openai_failure_text(void) {
+    const char *js = "{\"response\":{\"status\":\"failed\",\"status_details\":{\"type\":\"failed\","
+                     "\"error\":{\"type\":\"insufficient_quota\",\"code\":\"insufficient_quota\"}}}}";
+    jval_t *doc = json_parse(js, strlen(js));
+    assert(doc);
+    char why[160];
+    ai_openai_failure_text(json_get(doc, "response"), why, sizeof(why));
+    assert(failover_is_rejection_text(why)); /* the breaker can tell this is a refusal */
+    json_free(doc);
+
+    const char *plain = "{\"response\":{\"status\":\"failed\"}}";
+    doc = json_parse(plain, strlen(plain));
+    ai_openai_failure_text(json_get(doc, "response"), why, sizeof(why));
+    assert(strstr(why, "OpenAI response failed") && !failover_is_rejection_text(why));
+    json_free(doc);
+    ai_openai_failure_text(NULL, why, sizeof(why)); /* never crashes on a malformed reply */
+    assert(strstr(why, "OpenAI response failed"));
+}
+
+static void test_failover_http_status(void) {
+    assert(failover_http_is_rejection(401));
+    assert(failover_http_is_rejection(403));
+    assert(failover_http_is_rejection(429));
+    assert(failover_http_is_rejection(400));
+    assert(failover_http_is_rejection(404));
+    assert(!failover_http_is_rejection(408)); /* request timeout, 409 conflict, 499 client closed: try again */
+    assert(!failover_http_is_rejection(409));
+    assert(!failover_http_is_rejection(499));
+    assert(!failover_http_is_rejection(500));
+    assert(!failover_http_is_rejection(503));
+    assert(!failover_http_is_rejection(101));
+    assert(!failover_http_is_rejection(0));
 }
 
 static void test_sip_register_own_expires(void) {
@@ -799,11 +876,23 @@ static void test_health_file_and_verdicts(void) {
     health_file_t nosip = w;
     strcpy(nosip.sip, "unregistered");
     nosip.sip_since = 1000;
-    nosip.ts = 1300;
+    nosip.ts = 1000 + HEALTH_SIP_GRACE_SECS - 1;
     assert(health_judge(&nosip, true, true, 1000 + HEALTH_SIP_GRACE_SECS - 1, d, sizeof(d)) == HEALTH_OK); /* grace */
-    nosip.ts = 1400;
+    nosip.ts = 1300;
     assert(health_judge(&nosip, true, true, 1000 + 300, d, sizeof(d)) == HEALTH_SIP_DOWN);
     assert(strstr(d, "5 min"));
+
+    /* a file that survived a reboot (the clock restarted) and whose pid was reused is not a live service */
+    health_file_t old = w;
+    old.ts = 90000;
+    old.sip_since = 89000;
+    assert(health_judge(&old, true, true, 600, d, sizeof(d)) == HEALTH_SERVICE_DOWN);
+    assert(strstr(d, "restart"));
+    old = w;
+    old.sip_since = 700; /* only the SIP timestamp is from before the restart */
+    assert(health_judge(&old, true, true, 1010, d, sizeof(d)) == HEALTH_OK); /* sanity: 700 < now */
+    old.sip_since = 5000;
+    assert(health_judge(&old, true, true, 1010, d, sizeof(d)) == HEALTH_SERVICE_DOWN);
 
     assert(health_pid_alive((long)getpid()));
     assert(!health_pid_alive(0));
@@ -874,6 +963,10 @@ int main(void) {
     test_sip_watch();
     test_failover_breaker();
     test_failover_text_classifier();
+    test_failover_retry_needs_first_audio();
+    test_failover_http_status();
+    test_failover_post_call_decision();
+    test_openai_failure_text();
     test_config_fallback_and_greetings();
     test_config_drive_key_and_file_mode();
     test_sip_register_reply_timeout();

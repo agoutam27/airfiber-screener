@@ -148,4 +148,4 @@ It's stored in your own Google account's script properties. Your Telegram token 
 
 ## When the screener can't write its status file
 
-The screener keeps a tiny file in RAM, `/tmp/airfiber-screener.status` by default, which the heartbeat reads. It never touches flash. If you want it somewhere else, set `STATUS_FILE=` in `screener.conf`; the screener and the heartbeat command read the same setting.
+The screener keeps a tiny file in RAM, `/tmp/airfiber-screener.status` by default, which the heartbeat reads. It never touches flash. If you want it somewhere else, set `STATUS_FILE=` in `screener.conf`; the screener and the heartbeat command read the same setting. Times in the file restart at every boot, so a file left over from before a reboot (only possible if you put it on flash) is usually recognised and reported as the screener not running; if the screener has already been up longer than the old one had, it shows as frozen instead.

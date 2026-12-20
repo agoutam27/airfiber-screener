@@ -40,6 +40,8 @@ typedef struct {
     char end_reason[32];
     char provider[16];        /* the AI provider this call actually used */
     char ai_error_text[160];  /* why the AI session failed, if it did (from the provider) */
+    bool probation;           /* the main provider connected while tripped; not "back" until it speaks */
+    bool ai_spoke;            /* the AI produced audio on this call */
 
     call_stats_t st;
     uint64_t last_voice_ms;   /* last time the caller was heard (while the AI was quiet) */
@@ -95,6 +97,7 @@ static void call_ctx_destroy(active_call_ctx_t *c) {
 
 static void cb_audio(void *ud, const int16_t *pcm8k, size_t samples) {
     active_call_ctx_t *c = (active_call_ctx_t *)ud;
+    c->ai_spoke = true;
     if (c->awaiting_reply) {
         /* first audio since the caller stopped talking: this is the delay they feel */
         uint64_t now = now_ms();
@@ -477,7 +480,12 @@ static const char *provider_label(const char *p) {
 static void trip_primary(const screener_config_t *cfg, tg_bot_t *bot, const char *why) {
     const char *primary = cfg->provider;
     const char *fallback = cfg->fallback_provider;
-    if (!failover_trip(&g_failover, now_ms(), (uint64_t)cfg->fallback_retry_min * 60000ULL)) return;
+    if (!failover_trip(&g_failover, now_ms(), (uint64_t)cfg->fallback_retry_min * 60000ULL)) {
+        /* a retry that failed again: not news, but the wait starts over */
+        LOGW(LT_AI, "%s still refuses us (%.100s); using %s for another %d min",
+             provider_label(primary), why, provider_label(fallback), cfg->fallback_retry_min);
+        return;
+    }
     LOGW(LT_AI, "%s turned us away (%.100s); using %s for the next %d min",
          provider_label(primary), why, provider_label(fallback), cfg->fallback_retry_min);
     if (!bot) return;
@@ -487,6 +495,17 @@ static void trip_primary(const screener_config_t *cfg, tg_bot_t *bot, const char
              provider_label(primary), provider_label(fallback), provider_label(primary), cfg->fallback_retry_min);
     g_health.alert[ALERT_AI_BACK].active = false; /* an unsent "back" message is stale now */
     alert_arm(&g_health.alert[ALERT_AI_SWITCHED], bot, msg);
+}
+
+/* The main provider spoke on a call it was retried on: it really is back, so tell the owner. */
+static void primary_confirmed(const screener_config_t *cfg, tg_bot_t *bot) {
+    if (!failover_primary_spoke(&g_failover)) return;
+    LOGI(LT_AI, "%s is working again", provider_label(cfg->provider));
+    if (!bot) return;
+    char msg[160];
+    snprintf(msg, sizeof(msg), "\xE2\x9C\x85 %s is working again. Calls use it as before.", provider_label(cfg->provider));
+    g_health.alert[ALERT_AI_SWITCHED].active = false; /* an unsent "refused" message is stale now */
+    alert_arm(&g_health.alert[ALERT_AI_BACK], bot, msg);
 }
 
 /*
@@ -515,14 +534,11 @@ static ai_client_t *connect_ai(const screener_config_t *cfg, const ai_callbacks_
         ai_client_t *ai = timed_ai_connect(cfg, prov, budget_ms, cbs, ctx, at_ring, &why, t_begin);
         if (ai) {
             g_last_connect_fail_ms = 0;
-            if (is_primary && failover_clear(&g_failover)) {
-                LOGI(LT_AI, "%s is accepting connections again", provider_label(primary));
-                if (bot) {
-                    char msg[160];
-                    snprintf(msg, sizeof(msg), "\xE2\x9C\x85 %s is working again. Calls use it as before.", provider_label(primary));
-                    g_health.alert[ALERT_AI_SWITCHED].active = false; /* an unsent "refused" message is stale now */
-                    alert_arm(&g_health.alert[ALERT_AI_BACK], bot, msg);
-                }
+            if (is_primary && failover_primary_connected(&g_failover)) {
+                /* Accepting the connection proves nothing (no credit still connects): stay tripped until it speaks. */
+                LOGI(LT_AI, "%s accepted the connection again; waiting for it to speak before calling it back",
+                     provider_label(primary));
+                ctx->probation = true;
             } else if (!is_primary) {
                 if (primary_first) LOGI(LT_AI, "Using %s for this call (%s did not connect)", provider_label(prov), provider_label(primary));
                 else LOGI(LT_AI, "Using %s (%s is paused after refusing us)", provider_label(prov), provider_label(primary));
@@ -797,6 +813,10 @@ static void handle_active_call(const screener_config_t *cfg, sip_ctx_t *sip,
                 ctx->ai_error = true;
             }
         }
+        if (ctx->probation && ctx->ai_spoke) {
+            ctx->probation = false;
+            primary_confirmed(cfg, bot);
+        }
 
         /* Send 20 ms outbound RTP tick */
         now = now_ms();
@@ -867,11 +887,13 @@ finish:
         /*
          * A provider can accept the connection and then refuse the first request (no credit, quota).
          * That never shows up at connect time, so learn it here: the main provider errored with a
-         * refusal before it said a word. Network drops and our own send failures do not count.
+         * refusal before it said a word. Network drops and our own send failures do not count, unless it
+         * was the retry of a tripped provider (see failover_should_trip_after_call). A provider that spoke
+         * first (even unprompted) is not tripped here; the next call finds out.
          */
-        if (mode == MODE_RUN && cfg->fallback_provider[0] && ctx->ai_error && ctx->st.replies == 0 &&
-            strcmp(ctx->provider, cfg->provider) == 0 && failover_is_rejection_text(ctx->ai_error_text)) {
-            trip_primary(cfg, bot, ctx->ai_error_text);
+        if (mode == MODE_RUN && cfg->fallback_provider[0] && strcmp(ctx->provider, cfg->provider) == 0 &&
+            failover_should_trip_after_call(ctx->probation, ctx->ai_error, ctx->ai_spoke, ctx->ai_error_text)) {
+            trip_primary(cfg, bot, ctx->ai_error_text[0] ? ctx->ai_error_text : "failed before it said a word");
         }
         bool abnormal = ctx->ai_error || strcmp(ctx->end_reason, "ai_connect_failed") == 0;
         bool flagged = stats_is_flagged(st, abnormal);
