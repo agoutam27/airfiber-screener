@@ -298,9 +298,13 @@ class Controller:
             state['errors'].append(type(exc).__name__)
             # A provider can accept the connection and then refuse the first request (no credit, quota). That
             # never shows at connect time, so learn it here: the main provider failed before it said a word.
-            if (self.fallback_factory and state.get('provider') == self.config.provider and provider_errors
+            # On a retry (probation) any such failure counts: it restarts the pause instead of leaving a
+            # provider that connects and then drops to be tried first by every later call.
+            ai_failed = bool(provider_errors) or error_reason == 'ai_send_failed'
+            refused = bool(provider_errors) and classify_failure(provider_errors[0])
+            if (self.fallback_factory and state.get('provider') == self.config.provider and ai_failed
                     and 'first_ai_audio_after_answer_seconds' not in state['metrics']
-                    and classify_failure(provider_errors[0])):
+                    and (on_probation or refused)):
                 self._trip_primary()
 
         cap = None

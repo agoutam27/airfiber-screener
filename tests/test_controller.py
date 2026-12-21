@@ -417,6 +417,31 @@ class FallbackTests(ControllerBase):
         self.assertGreater(controller.failover.retry_at, 0)   # a full new cool-down
         self.assertEqual(self.alerts.armed, [])               # no "working again", no second "refused"
 
+    async def test_any_failure_before_audio_on_a_retry_restarts_the_pause(self):
+        class Drops(DemoAI):
+            async def events(self):
+                raise ConnectionError('closed')   # no refusal wording at all
+                yield
+
+        class Deaf(DemoAI):
+            async def send_audio(self, pcm):
+                raise ConnectionError('socket closed')
+            async def events(self):
+                await asyncio.sleep(60)
+                yield
+        for name, primary in (('events dropped', Drops), ('send failed', Deaf)):
+            with self.subTest(name):
+                controller = self.controller(primary=primary)
+                controller.failover.trip(1)
+                controller.failover.retry_at = 0     # cool-down over: this call retries Gemini
+                result = await controller.handle(DemoCall())
+                self.assertEqual((result['provider'], result['end_reason'] == 'completed'), ('gemini', False))
+                self.assertTrue(controller.failover.tripped)
+                self.assertGreater(controller.failover.retry_at, 0)   # a new full pause, not an expired one
+                self.assertEqual(self.alerts.armed, [])
+                nxt = await controller.handle(DemoCall())
+                self.assertEqual(nxt['provider'], 'openai')           # the next caller is not hung up on
+
     async def test_a_retry_is_only_good_news_once_the_ai_has_spoken(self):
         class SilentAI(DemoAI):
             async def events(self):
