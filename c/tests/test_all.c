@@ -7,6 +7,7 @@
 #include "json.h"
 #include "log.h"
 #include "sip.h"
+#include "handoff.h"
 #include "stats.h"
 #include "util.h"
 #include "ws.h"
@@ -941,7 +942,376 @@ static void test_sip_watch(void) {
     assert(sip_watch_update(&w, false, 99999999, 0, &out) == SIPW_NONE);
 }
 
+/* ---- handoff: state machine and the second SIP leg ---- */
+
+static void test_handoff_state_machine(void) {
+    int16_t tone[160];
+    handoff_ringback(0, tone);
+    assert(tone[0] == 0 && tone[5] == 2500 && tone[15] == -2500);
+    handoff_ringback(1000, tone); /* the quiet part of the cadence */
+    for (int i = 0; i < 160; i++) assert(tone[i] == 0);
+
+    handoff_t h;
+    handoff_init(&h, false);
+    assert(!handoff_request_auto(&h));
+    handoff_request_button(&h);
+    assert(handoff_step(&h, SIP_DIAL_IDLE, 0, 1800) == HANDOFF_ACT_NONE); /* disabled: nothing happens */
+
+    handoff_init(&h, true);
+    assert(handoff_request_auto(&h));
+    assert(handoff_step(&h, SIP_DIAL_IDLE, 1000, 1800) == HANDOFF_ACT_DIAL);
+    handoff_dialled(&h, true, 1000, 15);
+    assert(h.state == HANDOFF_RINGING);
+    assert(handoff_request_auto(&h)); /* already ringing */
+    assert(handoff_step(&h, SIP_DIAL_CALLING, 15999, 1800) == HANDOFF_ACT_NONE);
+    assert(handoff_step(&h, SIP_DIAL_CALLING, 16000, 1800) == HANDOFF_ACT_GIVE_UP);
+    assert(!handoff_request_auto(&h)); /* the AI gets one attempt per call */
+    handoff_request_button(&h);        /* the owner may still take it */
+    assert(handoff_step(&h, SIP_DIAL_IDLE, 20000, 1800) == HANDOFF_ACT_DIAL);
+    handoff_dialled(&h, true, 20000, 15);
+    assert(handoff_step(&h, SIP_DIAL_ANSWERED, 21000, 1800) == HANDOFF_ACT_BRIDGE);
+    assert(handoff_step(&h, SIP_DIAL_ANSWERED, 22000, 1800) == HANDOFF_ACT_NONE);
+    handoff_request_button(&h);
+    assert(handoff_step(&h, SIP_DIAL_ANSWERED, 23000, 1800) == HANDOFF_ACT_NONE);
+    assert(handoff_step(&h, SIP_DIAL_ENDED, 24000, 1800) == HANDOFF_ACT_END);
+
+    /* declined, and the bridged-call cap */
+    handoff_init(&h, true);
+    handoff_request_button(&h);
+    assert(handoff_step(&h, SIP_DIAL_IDLE, 0, 30) == HANDOFF_ACT_DIAL);
+    handoff_dialled(&h, true, 0, 15);
+    assert(handoff_step(&h, SIP_DIAL_FAILED, 100, 30) == HANDOFF_ACT_GIVE_UP);
+    handoff_request_button(&h);
+    assert(handoff_step(&h, SIP_DIAL_FAILED, 200, 30) == HANDOFF_ACT_DIAL);
+    handoff_dialled(&h, false, 200, 15); /* could not be started */
+    assert(h.state == HANDOFF_IDLE);
+    handoff_request_button(&h);
+    assert(handoff_step(&h, SIP_DIAL_IDLE, 300, 30) == HANDOFF_ACT_DIAL);
+    handoff_dialled(&h, true, 300, 15);
+    assert(handoff_step(&h, SIP_DIAL_ANSWERED, 400, 30) == HANDOFF_ACT_BRIDGE);
+    assert(handoff_step(&h, SIP_DIAL_ANSWERED, 30400, 30) == HANDOFF_ACT_END);
+}
+
+typedef struct {
+    char msg[32][4096];
+    int n;
+} tx_log_t;
+
+static bool tx_down; /* simulate a dead connection */
+
+static bool tx_record(void *ud, const char *msg, size_t len) {
+    tx_log_t *t = ud;
+    if (tx_down) return false;
+    assert(t->n < 32 && len < sizeof(t->msg[0]));
+    memcpy(t->msg[t->n], msg, len);
+    t->msg[t->n][len] = '\0';
+    t->n++;
+    return true;
+}
+
+/* The one sent message starting with `method `, searched from the newest. */
+static const char *tx_last(const tx_log_t *t, const char *method) {
+    size_t n = strlen(method);
+    for (int i = t->n - 1; i >= 0; i--) {
+        if (strncmp(t->msg[i], method, n) == 0 && t->msg[i][n] == ' ') return t->msg[i];
+    }
+    return NULL;
+}
+
+static void header_of(const char *msg, const char *name, char *out, size_t cap) {
+    char key[64];
+    snprintf(key, sizeof(key), "\r\n%s: ", name);
+    const char *p = strstr(msg, key);
+    assert(p != NULL);
+    p += strlen(key);
+    size_t n = strcspn(p, "\r\n");
+    assert(n < cap);
+    memcpy(out, p, n);
+    out[n] = '\0';
+}
+
+/* A response to the INVITE `inv` as the Jio side would send it. */
+static void feed_response(sip_ctx_t *sip, const char *inv, const char *status, const char *extra, const char *sdp) {
+    char via[256], from[320], to[320], cid[128], cseq[64], msg[2048];
+    header_of(inv, "Via", via, sizeof(via));
+    header_of(inv, "From", from, sizeof(from));
+    header_of(inv, "To", to, sizeof(to));
+    header_of(inv, "Call-ID", cid, sizeof(cid));
+    header_of(inv, "CSeq", cseq, sizeof(cseq));
+    snprintf(msg, sizeof(msg),
+             "SIP/2.0 %s\r\nVia: %s\r\nFrom: %s\r\nTo: %s;tag=peer1\r\nCall-ID: %s\r\nCSeq: %s\r\n%s"
+             "Content-Length: %zu\r\n\r\n%s",
+             status, via, from, to, cid, cseq, extra ? extra : "", sdp ? strlen(sdp) : (size_t)0, sdp ? sdp : "");
+    assert(sip_feed(sip, msg) == SIP_EV_NONE);
+}
+
+static sip_event_type_t feed_peer_request(sip_ctx_t *sip, const char *inv, const char *method) {
+    char from[320], to[320], cid[128], msg[1024];
+    header_of(inv, "From", from, sizeof(from));
+    header_of(inv, "To", to, sizeof(to));
+    header_of(inv, "Call-ID", cid, sizeof(cid));
+    snprintf(msg, sizeof(msg),
+             "%s sip:us@10.0.0.1 SIP/2.0\r\nVia: SIP/2.0/TLS 192.168.31.1:5068;branch=z9hG4bKpeer\r\n"
+             "From: %s;tag=peer1\r\nTo: %s\r\nCall-ID: %s\r\nCSeq: 7 %s\r\nContent-Length: 0\r\n\r\n",
+             method, to, from, cid, method);
+    return sip_feed(sip, msg);
+}
+
+static const char *ANSWER_SDP =
+    "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n"
+    "m=audio 40000 RTP/AVP 8 101\r\na=rtpmap:8 PCMA/8000\r\n";
+
+static void test_sip_dial_leg(void) {
+    screener_config_t cfg;
+    config_init_defaults(&cfg);
+    str_lcpy(cfg.sip_identity, "sip:+910000000000@ims.example", sizeof(cfg.sip_identity));
+    str_lcpy(cfg.sip_registrar, "sip:ims.example;transport=tls", sizeof(cfg.sip_registrar));
+    str_lcpy(cfg.sip_proxy, "<sip:192.168.31.1:5068>;lr", sizeof(cfg.sip_proxy));
+    str_lcpy(cfg.sip_username, "user@ims.example", sizeof(cfg.sip_username));
+    str_lcpy(cfg.sip_password, "secret", sizeof(cfg.sip_password));
+    cfg.sip_answer_delay_ms = 0;
+
+    static tx_log_t tx;
+    tx.n = 0;
+    sip_ctx_t *sip = sip_create(&cfg);
+    assert(sip != NULL);
+    sip_set_tx_hook(sip, tx_record, &tx);
+
+    assert(!sip_dial(sip, "+910000000001")); /* no incoming call to hand over */
+
+    const char *inbound_fmt =
+        "INVITE sip:us@10.0.0.1 SIP/2.0\r\nVia: SIP/2.0/TLS 192.168.31.1:5068;branch=z9hG4bKin\r\n"
+        "From: <sip:+919999999999@ims.example>;tag=c1\r\nTo: <sip:+910000000000@ims.example>\r\n"
+        "Call-ID: inbound-1\r\nCSeq: 1 INVITE\r\nContent-Type: application/sdp\r\n\r\n%s";
+    char inbound[1024];
+    snprintf(inbound, sizeof(inbound), inbound_fmt, ANSWER_SDP);
+    assert(sip_feed(sip, inbound) == SIP_EV_INCOMING_ANSWERED);
+
+    assert(sip_dial(sip, "+910000000001"));
+    assert(sip_dial_state(sip) == SIP_DIAL_CALLING);
+    assert(!sip_dial(sip, "+910000000001")); /* one leg at a time */
+    static char inv[4096];
+    str_lcpy(inv, tx_last(&tx, "INVITE"), sizeof(inv));
+    assert(strncmp(inv, "INVITE sip:+910000000001@ims.example SIP/2.0\r\n", 46) == 0);
+    assert(strstr(inv, "Route: <sip:192.168.31.1:5068;transport=tls;lr>\r\n"));
+    assert(strstr(inv, "m=audio ") && strstr(inv, "RTP/AVP 8 0 101\r\n"));
+    assert(!strstr(inv, "m=text") && !strstr(inv, "AMR"));
+
+    /* reliable 183 with the answer: PRACK it, over the reversed Record-Route set */
+    const char *rr = "Require: 100rel\r\nRSeq: 1\r\nRecord-Route: <sip:p1;lr>, <sip:p2;lr>\r\n"
+                     "Contact: <sip:owner@192.168.31.1:5068;transport=tls>\r\n";
+    feed_response(sip, inv, "183 Session Progress", rr, ANSWER_SDP);
+    const char *prack = tx_last(&tx, "PRACK");
+    assert(prack && strstr(prack, "RAck: 1 101 INVITE\r\n"));
+    assert(strstr(prack, "Route: <sip:p2;lr>, <sip:p1;lr>\r\n"));
+    int sent = tx.n;
+    feed_response(sip, inv, "183 Session Progress", rr, ANSWER_SDP);
+    assert(tx.n == sent); /* a retransmitted 183 is not acknowledged twice */
+    int16_t pcm[160] = {0};
+    assert(!sip_dial_send_pcm(sip, pcm)); /* no audio to the owner before the answer */
+
+    feed_response(sip, inv, "200 OK", "Record-Route: <sip:p1;lr>, <sip:p2;lr>\r\n"
+                  "Contact: <sip:owner@192.168.31.1:5068;transport=tls>\r\n"
+                  "Session-Expires: 1800;refresher=uas\r\n", NULL);
+    assert(sip_dial_state(sip) == SIP_DIAL_ANSWERED);
+    const char *ack = tx_last(&tx, "ACK");
+    assert(ack && strncmp(ack, "ACK sip:owner@192.168.31.1:5068;transport=tls SIP/2.0", 53) == 0);
+    assert(strstr(ack, "Route: <sip:p2;lr>, <sip:p1;lr>\r\n") && strstr(ack, "CSeq: 101 ACK\r\n"));
+    assert(sip_dial_send_pcm(sip, pcm));
+    assert(!tx_last(&tx, "UPDATE")); /* never narrow the codec list */
+
+    /* a re-INVITE on this leg is ours to accept, not a second caller to reject */
+    assert(feed_peer_request(sip, inv, "INVITE") == SIP_EV_NONE);
+    assert(strncmp(tx.msg[tx.n - 1], "SIP/2.0 200 OK\r\n", 16) == 0 && strstr(tx.msg[tx.n - 1], "m=audio "));
+    assert(feed_peer_request(sip, inv, "BYE") == SIP_EV_NONE); /* the incoming call stays up */
+    assert(sip_dial_state(sip) == SIP_DIAL_ENDED);
+    assert(sip_in_call(sip));
+
+    /* cancel before any provisional response: CANCEL waits for the first one */
+    tx.n = 0;
+    assert(sip_dial(sip, "+910000000001"));
+    str_lcpy(inv, tx_last(&tx, "INVITE"), sizeof(inv));
+    sip_dial_hangup(sip);
+    assert(sip_dial_state(sip) == SIP_DIAL_IDLE && !tx_last(&tx, "CANCEL"));
+    feed_response(sip, inv, "100 Trying", NULL, NULL);
+    const char *cancel = tx_last(&tx, "CANCEL");
+    assert(cancel && strstr(cancel, "CSeq: 101 CANCEL\r\n"));
+    char v1[256], v2[256];
+    header_of(inv, "Via", v1, sizeof(v1));
+    header_of(cancel, "Via", v2, sizeof(v2));
+    assert(strcmp(v1, v2) == 0); /* same branch as the INVITE */
+    assert(!sip_dial(sip, "+910000000001")); /* wait for the cancelled INVITE to finish */
+    feed_response(sip, inv, "487 Request Terminated", NULL, NULL);
+    assert(tx_last(&tx, "ACK") && sip_dial_state(sip) == SIP_DIAL_IDLE);
+
+    /* answered just as we gave up: acknowledge and hang up */
+    tx.n = 0;
+    assert(sip_dial(sip, "+910000000001"));
+    str_lcpy(inv, tx_last(&tx, "INVITE"), sizeof(inv));
+    feed_response(sip, inv, "180 Ringing", NULL, NULL);
+    sip_dial_hangup(sip);
+    feed_response(sip, inv, "200 OK", NULL, ANSWER_SDP);
+    assert(tx_last(&tx, "ACK") && tx_last(&tx, "BYE"));
+    assert(sip_dial_state(sip) == SIP_DIAL_IDLE);
+
+    /* challenged once, then refused */
+    tx.n = 0;
+    assert(sip_dial(sip, "+910000000001"));
+    str_lcpy(inv, tx_last(&tx, "INVITE"), sizeof(inv));
+    feed_response(sip, inv, "407 Proxy Authentication Required",
+                  "Proxy-Authenticate: Digest realm=\"ims.example\", nonce=\"abc\", qop=\"auth\"\r\n", NULL);
+    assert(tx_last(&tx, "ACK"));
+    str_lcpy(inv, tx_last(&tx, "INVITE"), sizeof(inv));
+    assert(strstr(inv, "Proxy-Authorization: Digest username=\"user@ims.example\""));
+    assert(strstr(inv, "CSeq: 102 INVITE\r\n"));
+    feed_response(sip, inv, "486 Busy Here", NULL, NULL);
+    assert(sip_dial_state(sip) == SIP_DIAL_FAILED);
+
+    /* the connection drops: the hang-up is sent once it is back */
+    tx.n = 0;
+    tx_down = true;
+    assert(!sip_dial(sip, "+910000000001")); /* never left: no pretending to ring */
+    assert(sip_dial_state(sip) == SIP_DIAL_IDLE);
+    tx_down = false;
+    assert(sip_dial(sip, "+910000000001"));
+    str_lcpy(inv, tx_last(&tx, "INVITE"), sizeof(inv));
+    feed_response(sip, inv, "180 Ringing", NULL, NULL);
+    tx_down = true;
+    sip_dial_hangup(sip);
+    assert(!tx_last(&tx, "CANCEL"));
+    tx_down = false;
+    sip_dial_resend(sip);
+    assert(tx_last(&tx, "CANCEL"));
+    feed_response(sip, inv, "487 Request Terminated", NULL, NULL);
+
+    tx.n = 0;
+    assert(sip_dial(sip, "+910000000001"));
+    str_lcpy(inv, tx_last(&tx, "INVITE"), sizeof(inv));
+    feed_response(sip, inv, "200 OK", NULL, ANSWER_SDP);
+    assert(sip_dial_state(sip) == SIP_DIAL_ANSWERED);
+    tx_down = true;
+    sip_dial_hangup(sip);
+    tx_down = false;
+    assert(!tx_last(&tx, "BYE"));
+    sip_dial_resend(sip);
+    assert(tx_last(&tx, "BYE"));
+    int after = tx.n;
+    sip_dial_resend(sip);
+    assert(tx.n == after); /* once */
+
+    /* an earlier ring answered after we had moved on: hang that one up, keep the current one */
+    static char old_inv[4096];
+    str_lcpy(old_inv, inv, sizeof(old_inv));
+    tx.n = 0;
+    assert(sip_dial(sip, "+910000000001"));
+    feed_response(sip, old_inv, "200 OK", "Contact: <sip:late@192.168.31.1:5068;transport=tls>\r\n", ANSWER_SDP);
+    char old_cid[128];
+    header_of(old_inv, "Call-ID", old_cid, sizeof(old_cid));
+    const char *stray = tx_last(&tx, "BYE");
+    assert(stray && strstr(stray, old_cid) && strstr(stray, ";tag=peer1"));
+    assert(strncmp(stray, "BYE sip:late@192.168.31.1:5068;transport=tls SIP/2.0", 52) == 0);
+    assert(tx_last(&tx, "ACK") && strstr(tx_last(&tx, "ACK"), old_cid));
+    assert(sip_dial_state(sip) == SIP_DIAL_CALLING);
+    str_lcpy(inv, tx.msg[0], sizeof(inv));
+    feed_response(sip, inv, "486 Busy Here", NULL, NULL);
+
+    /* the caller hangs up while the owner's phone rings: cancel it */
+    tx.n = 0;
+    assert(sip_dial(sip, "+910000000001"));
+    str_lcpy(inv, tx_last(&tx, "INVITE"), sizeof(inv));
+    feed_response(sip, inv, "180 Ringing", NULL, NULL);
+    assert(sip_feed(sip,
+                    "BYE sip:us@10.0.0.1 SIP/2.0\r\nVia: SIP/2.0/TLS 192.168.31.1:5068;branch=z9hG4bKbye\r\n"
+                    "From: <sip:+919999999999@ims.example>;tag=c1\r\nTo: <sip:+910000000000@ims.example>\r\n"
+                    "Call-ID: inbound-1\r\nCSeq: 2 BYE\r\nContent-Length: 0\r\n\r\n") == SIP_EV_CALL_ENDED);
+    assert(tx_last(&tx, "CANCEL"));
+    assert(!sip_in_call(sip));
+
+    sip_destroy(sip);
+    config_free(&cfg);
+}
+
+static void test_handoff_config_and_prompt(void) {
+    screener_config_t cfg;
+    char err[200];
+    config_init_defaults(&cfg);
+    assert(cfg.handoff_ring_seconds == 15 && cfg.handoff_max_seconds == 1800);
+    str_lcpy(cfg.owner_name, "Rohan", sizeof(cfg.owner_name));
+    str_lcpy(cfg.owner_nicknames, "Sunny,Ro", sizeof(cfg.owner_nicknames));
+
+    /* no number: the prompt and the tools stay as they were */
+    assert(config_render_prompt(&cfg, "Assistant of {OWNER_NAME}"));
+    assert(strcmp(cfg.prompt, "Assistant of Rohan") == 0);
+    strbuf_t sb;
+    strbuf_init(&sb, 2048);
+    for (int i = 0; i < 2; i++) {
+        sb.len = 0;
+        assert(ai_build_setup_json_for(&cfg, i ? "openai" : "gemini", &sb));
+        assert(!strstr(sb.data, "connect_owner"));
+        jval_t *j = json_parse(sb.data, sb.len);
+        assert(j);
+        json_free(j);
+    }
+
+    str_lcpy(cfg.handoff_number, "+910000000001", sizeof(cfg.handoff_number));
+    assert(config_render_prompt(&cfg, "Assistant of {OWNER_NAME}"));
+    assert(strstr(cfg.prompt, "connect_owner") && strstr(cfg.prompt, "Sunny,Ro"));
+    assert(strstr(cfg.prompt, "Rohan") && !strstr(cfg.prompt, "{OWNER_"));
+    for (int i = 0; i < 2; i++) {
+        sb.len = 0;
+        assert(ai_build_setup_json_for(&cfg, i ? "openai" : "gemini", &sb));
+        jval_t *j = json_parse(sb.data, sb.len);
+        assert(j);
+        json_free(j);
+        assert(strstr(sb.data, "\"name\":\"connect_owner\""));
+        assert(!strstr(sb.data, "+910000000001")); /* the number never reaches the AI provider */
+    }
+    cfg.owner_nicknames[0] = '\0';
+    assert(config_render_prompt(&cfg, "x"));
+    assert(strstr(cfg.prompt, "connect_owner") && !strstr(cfg.prompt, "use these names"));
+
+    assert(config_validate(&cfg, MODE_DOCTOR, err, sizeof(err)));
+    const char *bad[] = {"9000000001", "+91 90000 00001", "+1234567", "+1234567890123456", "+91abc0000001"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        str_lcpy(cfg.handoff_number, bad[i], sizeof(cfg.handoff_number));
+        assert(!config_validate(&cfg, MODE_DOCTOR, err, sizeof(err)) && strstr(err, "HANDOFF_NUMBER"));
+    }
+    str_lcpy(cfg.handoff_number, "+910000000001", sizeof(cfg.handoff_number));
+    cfg.handoff_ring_seconds = 19;
+    assert(!config_validate(&cfg, MODE_DOCTOR, err, sizeof(err)) && strstr(err, "HANDOFF_RING"));
+    cfg.handoff_ring_seconds = 0;
+    assert(!config_validate(&cfg, MODE_DOCTOR, err, sizeof(err)) && strstr(err, "HANDOFF_RING"));
+    cfg.handoff_ring_seconds = 15;
+    cfg.handoff_max_seconds = 3600;
+    assert(!config_validate(&cfg, MODE_DOCTOR, err, sizeof(err)) && strstr(err, "HANDOFF_MAX"));
+
+    /* tool replies and notes are valid JSON for both providers */
+    for (int openai = 0; openai < 2; openai++) {
+        for (int ok = 0; ok < 2; ok++) {
+            sb.len = 0;
+            ai_tool_response_json(openai, "c1", "connect_owner", ok, &sb);
+            jval_t *j = json_parse(sb.data, sb.len);
+            assert(j);
+            json_free(j);
+            assert(strstr(sb.data, "note"));
+        }
+        sb.len = 0;
+        ai_tool_response_json(openai, "c1", "classify_call", true, &sb);
+        assert(!strstr(sb.data, "note"));
+        sb.len = 0;
+        ai_note_json(openai, "the owner \"did not\" pick up\n", &sb);
+        jval_t *j = json_parse(sb.data, sb.len);
+        assert(j);
+        json_free(j);
+    }
+    strbuf_free(&sb);
+    config_free(&cfg);
+}
+
 int main(void) {
+    test_handoff_state_machine();
+    test_sip_dial_leg();
+    test_handoff_config_and_prompt();
     test_md5_and_digest();
     test_base64();
     test_json_roundtrip();

@@ -29,6 +29,8 @@ typedef struct {
     void (*on_end_call)(void *userdata, const char *category);
     void (*on_turn_complete)(void *userdata);
     void (*on_error)(void *userdata, const char *reason);
+    /* The model wants the caller put through. Return false if that is not possible. May be NULL. */
+    bool (*on_connect_owner)(void *userdata, const char *reason);
 } ai_callbacks_t;
 
 typedef struct ai_client ai_client_t;
@@ -53,6 +55,8 @@ int ai_fd(const ai_client_t *ai);
 bool ai_has_pending(const ai_client_t *ai);
 bool ai_send_audio(ai_client_t *ai, const int16_t *pcm8k, size_t samples);
 bool ai_poll(ai_client_t *ai);
+/* Tell the model something that happened on the line, and have it act on it now. */
+bool ai_send_note(ai_client_t *ai, const char *text);
 const ai_stats_t *ai_get_stats(const ai_client_t *ai);
 void ai_close(ai_client_t *ai);
 
@@ -61,5 +65,8 @@ void ai_close(ai_client_t *ai);
 void ai_openai_failure_text(const jval_t *response, char *out, size_t cap);
 bool ai_build_setup_json(const screener_config_t *cfg, strbuf_t *out);
 bool ai_build_setup_json_for(const screener_config_t *cfg, const char *provider, strbuf_t *out);
+/* The reply to a tool call, and the message ai_send_note() sends. */
+void ai_tool_response_json(bool openai, const char *id, const char *name, bool ok, strbuf_t *out);
+void ai_note_json(bool openai, const char *text, strbuf_t *out);
 
 #endif

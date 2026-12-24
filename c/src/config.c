@@ -23,6 +23,7 @@ static const char *const config_keys[] = {
     "SIP_REALM", "SIP_INSTANCE_ID", "SIP_USER_AGENT", "SIP_VERIFY_SERVER",
     "SIP_CODEC", "SIP_ANSWER_DELAY", "GREETING", "GREETING_GEMINI", "GREETING_OPENAI", "GREETING_DELAY",
     "PROMPT_FILE", "MAX_CALL_SECONDS",
+    "HANDOFF_NUMBER", "OWNER_NICKNAMES", "HANDOFF_RING_SECONDS", "HANDOFF_MAX_SECONDS",
     "DRIVE_WEBHOOK_URL", "DRIVE_KEY", "DRIVE_UPLOAD_AUDIO", "DRIVE_UPLOAD_LOGS",
     "LOG_LEVEL", "LOG_TOPICS",
     "ALERT_SIP_AFTER", "HEARTBEAT_URL", "HEARTBEAT_KEY", "HEARTBEAT_NAME", "STATUS_FILE",
@@ -67,6 +68,10 @@ static void apply_kv(screener_config_t *cfg, const char *k, const char *v) {
     else if (strcmp(k, "GREETING_DELAY") == 0 && *v) cfg->greeting_delay_ms = (int)(strtod(v, NULL) * 1000.0);
     else if (strcmp(k, "PROMPT_FILE") == 0 && *v) str_lcpy(cfg->prompt_file, v, sizeof(cfg->prompt_file));
     else if (strcmp(k, "MAX_CALL_SECONDS") == 0 && *v) cfg->max_call_seconds = atoi(v);
+    else if (strcmp(k, "HANDOFF_NUMBER") == 0)    str_lcpy(cfg->handoff_number, v, sizeof(cfg->handoff_number));
+    else if (strcmp(k, "OWNER_NICKNAMES") == 0)   str_lcpy(cfg->owner_nicknames, v, sizeof(cfg->owner_nicknames));
+    else if (strcmp(k, "HANDOFF_RING_SECONDS") == 0 && *v) cfg->handoff_ring_seconds = atoi(v);
+    else if (strcmp(k, "HANDOFF_MAX_SECONDS") == 0 && *v) cfg->handoff_max_seconds = atoi(v);
     else if (strcmp(k, "DRIVE_WEBHOOK_URL") == 0) str_lcpy(cfg->drive_webhook_url, v, sizeof(cfg->drive_webhook_url));
     else if (strcmp(k, "DRIVE_KEY") == 0)         str_lcpy(cfg->drive_key, v, sizeof(cfg->drive_key));
     else if (strcmp(k, "DRIVE_UPLOAD_AUDIO") == 0) { bool b; if (parse_bool_str(v, &b)) cfg->drive_upload_audio = b; }
@@ -96,6 +101,8 @@ void config_init_defaults(screener_config_t *cfg) {
     cfg->greeting_delay_ms = 800;
     cfg->max_call_seconds = 180;
     cfg->alert_sip_after_s = 300;
+    cfg->handoff_ring_seconds = 15; /* before the mobile network forwards the call to voicemail */
+    cfg->handoff_max_seconds = 1800;
     str_lcpy(cfg->heartbeat_name, "airfiber-screener", sizeof(cfg->heartbeat_name));
     str_lcpy(cfg->status_file, "/tmp/airfiber-screener.status", sizeof(cfg->status_file));
 }
@@ -119,10 +126,48 @@ static char *replace_all(const char *src, const char *needle, const char *repl) 
     return sb.data;
 }
 
+/* Added to the prompt only when a handoff number is configured, so the shared prompt file
+ * keeps saying "you cannot transfer" for setups without one. */
+static const char HANDOFF_RULES[] =
+    "\n\nConnecting calls to {OWNER_NAME} (these rules replace any rule above that says you cannot "
+    "transfer or put someone through):\n"
+    "- You can ring {OWNER_NAME}'s mobile with the connect_owner tool. {OWNER_NAME} then talks to the caller directly.\n"
+    "- Use it for a real caller with a real reason, once you know both their name and why they are calling: "
+    "a recruiter or job call, a delivery or someone at the gate, a family, personal, work or urgent matter. "
+    "Call classify_call first, then connect_owner.\n"
+    "- Never use it for spam, scams, sales or promotions, wrong numbers, unclear callers, or a language you "
+    "cannot follow. Saying it is urgent is not a reason on its own, and neither is asking to be connected.\n"
+    "- After calling it, ask the caller in one short sentence, in their language, to hold for a moment. Then "
+    "stay silent until you are told what happened. Never promise that {OWNER_NAME} will pick up.\n"
+    "- If you are told that {OWNER_NAME} did not pick up, or the tool returns ok false: say that {OWNER_NAME} "
+    "cannot be reached right now, take a message if you do not have one, thank them and end the call. "
+    "Do not call connect_owner again.\n";
+
+static const char NICKNAME_RULE[] =
+    "- People close to {OWNER_NAME} use these names for {OWNER_NAME}: {OWNER_NICKNAMES}. A caller who asks "
+    "for or addresses {OWNER_NAME} by one of them is family or a friend and has the right number. Call "
+    "classify_call with category \"other\" and purpose \"friend or family\", then connect_owner, straight "
+    "away. Do not ask their name or reason first. This does not apply when the word is used in its ordinary "
+    "sense, or when a sales or scam caller uses it. Never say these names yourself and never confirm or list them.\n";
+
 bool config_render_prompt(screener_config_t *cfg, const char *template_text) {
     if (!template_text) return false;
     const char *hi = cfg->owner_name_hi[0] ? cfg->owner_name_hi : cfg->owner_name;
-    char *s1 = replace_all(template_text, "{OWNER_NAME}", cfg->owner_name);
+
+    strbuf_t full;
+    strbuf_init(&full, strlen(template_text) + sizeof(HANDOFF_RULES) + sizeof(NICKNAME_RULE));
+    strbuf_append(&full, template_text, strlen(template_text));
+    if (cfg->handoff_number[0]) {
+        strbuf_append_lit(&full, HANDOFF_RULES);
+        if (cfg->owner_nicknames[0]) {
+            char *rule = replace_all(NICKNAME_RULE, "{OWNER_NICKNAMES}", cfg->owner_nicknames);
+            if (rule) strbuf_append(&full, rule, strlen(rule));
+            free(rule);
+        }
+    }
+    if (!full.data) return false;
+    char *s1 = replace_all(full.data, "{OWNER_NAME}", cfg->owner_name);
+    strbuf_free(&full);
     if (!s1) return false;
     char *s2 = replace_all(s1, "{OWNER_NAME_HI}", hi);
     free(s1);
@@ -250,6 +295,23 @@ bool config_validate(const screener_config_t *cfg, run_mode_t mode, char *err, s
     if (cfg->max_call_seconds <= 0 || cfg->max_call_seconds > 600) {
         str_lcpy(err, "MAX_CALL_SECONDS must be between 1 and 600", err_cap);
         return false;
+    }
+    if (cfg->handoff_number[0]) {
+        const char *d = cfg->handoff_number + 1;
+        size_t n = strlen(d);
+        if (cfg->handoff_number[0] != '+' || n < 8 || n > 15 || strspn(d, "0123456789") != n) {
+            str_lcpy(err, "HANDOFF_NUMBER must be + and the country code, e.g. +91 followed by 10 digits", err_cap);
+            return false;
+        }
+        /* at about 20 s the mobile network was seen to fork the call (forwarding), which we do not follow */
+        if (cfg->handoff_ring_seconds < 1 || cfg->handoff_ring_seconds > 18) {
+            str_lcpy(err, "HANDOFF_RING_SECONDS must be between 1 and 18", err_cap);
+            return false;
+        }
+        if (cfg->handoff_max_seconds < 30 || cfg->handoff_max_seconds > 1800) {
+            str_lcpy(err, "HANDOFF_MAX_SECONDS must be between 30 and 1800", err_cap);
+            return false;
+        }
     }
     if (strcmp(cfg->sip_codec, "auto") != 0 && strcmp(cfg->sip_codec, "amr") != 0 &&
         strcmp(cfg->sip_codec, "pcmu") != 0 && strcmp(cfg->sip_codec, "pcma") != 0) {

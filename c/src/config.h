@@ -48,6 +48,11 @@ typedef struct {
     char prompt_file[256];
     int max_call_seconds;
 
+    char handoff_number[24];    /* "+91..." rung to take a call over; "" = no handoff at all */
+    char owner_nicknames[128];  /* comma-separated; a caller using one is put through at once */
+    int handoff_ring_seconds;
+    int handoff_max_seconds;    /* cap on the call once the owner has joined */
+
     char drive_webhook_url[512];
     char drive_key[128];        /* shared secret the Apps Script checks (DRIVE_KEY script property) */
     bool drive_upload_audio;

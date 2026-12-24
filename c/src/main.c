@@ -3,6 +3,7 @@
 #include "config.h"
 #include "drive.h"
 #include "failover.h"
+#include "handoff.h"
 #include "health.h"
 #include "http.h"
 #include "sip.h"
@@ -46,6 +47,11 @@ typedef struct {
     call_stats_t st;
     uint64_t last_voice_ms;   /* last time the caller was heard (while the AI was quiet) */
     bool awaiting_reply;      /* caller spoke; waiting for the AI's first audio */
+
+    handoff_t handoff;
+    ringbuf_t owner_ring;     /* bridged: caller audio on its way to the owner */
+    bool bridged;             /* the owner joined this call */
+    bool hold_note_due;       /* the owner tapped Take call, so the AI has not been told yet */
 } active_call_ctx_t;
 
 /* One greeting recording per provider (index 0 = gemini, 1 = openai); either may be empty. */
@@ -81,6 +87,12 @@ static active_call_ctx_t *call_ctx_create(bool with_rec) {
         free(c);
         return NULL;
     }
+    if (!ringbuf_init(&c->owner_ring, 8000 * sizeof(int16_t))) {
+        ringbuf_free(&c->tx_ring);
+        ringbuf_free(&c->rx_rec_ring);
+        free(c);
+        return NULL;
+    }
     strbuf_init(&c->transcript, 1024);
     stats_init(&c->st);
     str_lcpy(c->end_reason, "caller_or_control_hangup", sizeof(c->end_reason));
@@ -91,6 +103,7 @@ static void call_ctx_destroy(active_call_ctx_t *c) {
     if (!c) return;
     ringbuf_free(&c->tx_ring);
     ringbuf_free(&c->rx_rec_ring);
+    ringbuf_free(&c->owner_ring);
     strbuf_free(&c->transcript);
     free(c);
 }
@@ -169,6 +182,14 @@ static void cb_error(void *ud, const char *reason) {
     c->ai_done = true;
 }
 
+static bool cb_connect_owner(void *ud, const char *reason) {
+    active_call_ctx_t *c = (active_call_ctx_t *)ud;
+    (void)reason; /* may quote the caller; not logged */
+    bool ok = handoff_request_auto(&c->handoff);
+    LOGI(LT_CALL, "AI asked to connect the owner%s", ok ? "" : ": not possible");
+    return ok;
+}
+
 static ai_callbacks_t make_ai_cbs(void) {
     ai_callbacks_t cbs = {
         .on_audio = cb_audio,
@@ -178,6 +199,7 @@ static ai_callbacks_t make_ai_cbs(void) {
         .on_end_call = cb_end_call,
         .on_turn_complete = cb_turn_complete,
         .on_error = cb_error,
+        .on_connect_owner = cb_connect_owner,
     };
     return cbs;
 }
@@ -615,6 +637,15 @@ static int run_doctor(const screener_config_t *cfg, bool loaded) {
     }
     if (!any_greeting) printf("Greeting WAV:  not set\n");
 
+    if (cfg->handoff_number[0]) {
+        char masked[32];
+        log_mask_number(cfg->handoff_number, masked, sizeof(masked));
+        printf("Call handoff:  ring %s for %ds, connected calls capped at %ds, nicknames %s\n", masked,
+               cfg->handoff_ring_seconds, cfg->handoff_max_seconds, cfg->owner_nicknames[0] ? "set" : "not set");
+    } else {
+        printf("Call handoff:  off (set HANDOFF_NUMBER to have calls put through to your mobile)\n");
+    }
+
     char err[256] = {0};
     if (config_validate(cfg, MODE_RUN, err, sizeof(err))) {
         printf("Live run cfg:  valid\n");
@@ -622,6 +653,45 @@ static int run_doctor(const screener_config_t *cfg, bool loaded) {
         printf("Live run cfg:  incomplete (%s)\n", err);
     }
     return 0;
+}
+
+#define HOLD_NOTE "The owner asked to take this call and their phone is ringing. Ask the caller in one short " \
+                  "sentence, in their language, to hold for a moment, then stay silent until told what happened."
+#define NO_ANSWER_NOTE "The owner did not pick up. Tell the caller in one short sentence, in their language, that the " \
+                       "owner cannot be reached right now. Take a message if you do not have one, then end the call."
+/* How long the AI gets to take a message after nobody picked up. */
+#define AFTER_HANDOFF_MS 45000ULL
+/* Audio queued between the two legs beyond this is dropped, to keep the delay down. */
+#define BRIDGE_QUEUE_BYTES (1600 * sizeof(int16_t))
+
+static void note_ai_stats(active_call_ctx_t *ctx, const ai_client_t *ai) {
+    if (!ai) return;
+    const ai_stats_t *as = ai_get_stats(ai);
+    ctx->st.aimsg_n = as->msgs;
+    ctx->st.aimsg_max_ms = as->max_msg_ms;
+}
+
+static void bridge_queue(ringbuf_t *rb, const int16_t *pcm, int samples) {
+    ringbuf_write(rb, pcm, (size_t)samples * sizeof(int16_t));
+    while (ringbuf_avail(rb) > BRIDGE_QUEUE_BYTES) {
+        int16_t skip[160];
+        if (ringbuf_read(rb, skip, sizeof(skip)) == 0) break;
+    }
+}
+
+/* Nobody picked up: stop ringing and let the AI finish with the caller. False = the call was hung up. */
+static bool give_caller_back(active_call_ctx_t *ctx, sip_ctx_t *sip, ai_client_t *ai, uint64_t *deadline_ms) {
+    sip_dial_hangup(sip);
+    LOGI(LT_CALL, "The owner did not take the call");
+    if (ai && !ctx->ai_error) {
+        ctx->pending_end = false;
+        ctx->ai_done = false;
+        if (*deadline_ms < now_ms() + AFTER_HANDOFF_MS) *deadline_ms = now_ms() + AFTER_HANDOFF_MS;
+        if (ai_send_note(ai, NO_ANSWER_NOTE)) return true;
+    }
+    str_lcpy(ctx->end_reason, "handoff_no_answer", sizeof(ctx->end_reason));
+    sip_hangup(sip);
+    return false;
 }
 
 static void handle_active_call(const screener_config_t *cfg, sip_ctx_t *sip,
@@ -648,6 +718,10 @@ static void handle_active_call(const screener_config_t *cfg, sip_ctx_t *sip,
 
     ulaw_rec_t rec;
     bool rec_on = rec_want && ulaw_rec_init(&rec, cfg->max_call_seconds);
+
+    handoff_init(&ctx->handoff, mode == MODE_RUN && cfg->handoff_number[0]);
+    uint64_t ring_started_ms = 0;
+    uint64_t last_tx_audio_ms = 0;
 
     if (!pre_ctx) log_recorder_mark();
     if (answer_lag_ms >= 0) ctx->st.answer_lag_ms = answer_lag_ms;
@@ -712,7 +786,7 @@ static void handle_active_call(const screener_config_t *cfg, sip_ctx_t *sip,
         }
         last_loop_ms = now;
         health_tick(cfg, sip, bot);
-        if (now >= deadline_ms) {
+        if (ctx->handoff.state == HANDOFF_IDLE && now >= deadline_ms) {
             LOGD(LT_CALL, "Call reached max duration (%ds); hanging up", cfg->max_call_seconds);
             str_lcpy(ctx->end_reason, "hard_cap", sizeof(ctx->end_reason));
             sip_hangup(sip);
@@ -726,14 +800,24 @@ static void handle_active_call(const screener_config_t *cfg, sip_ctx_t *sip,
             break;
         }
 
-        if (ctx->ai_done && !draining_end) {
+        if (mode == MODE_RUN && bot && tg_take_pickup(bot, call_id) && ctx->handoff.state == HANDOFF_IDLE) {
+            LOGI(LT_CALL, "Take call requested via Telegram");
+            handoff_request_button(&ctx->handoff);
+            ctx->hold_note_due = true;
+        }
+
+        /* While the owner is being rung or is talking, the AI no longer decides when the call ends. */
+        bool handing_off = ctx->handoff.state != HANDOFF_IDLE || ctx->handoff.pending;
+        if (handing_off) draining_end = false;
+
+        if (ctx->ai_done && !draining_end && !handing_off) {
             if (ctx->ai_error || ringbuf_avail(&ctx->tx_ring) == 0) {
                 sip_hangup(sip);
                 break;
             }
             draining_end = true;
         }
-        if (draining_end && ringbuf_avail(&ctx->tx_ring) == 0) {
+        if (draining_end && !handing_off && ringbuf_avail(&ctx->tx_ring) == 0) {
             sip_hangup(sip);
             break;
         }
@@ -744,15 +828,17 @@ static void handle_active_call(const screener_config_t *cfg, sip_ctx_t *sip,
             next_tg_ms = now + 2000;
         }
 
-        struct pollfd pfds[3];
+        struct pollfd pfds[4];
         int nfds = 0;
-        int s_idx = -1, r_idx = -1, a_idx = -1;
+        int s_idx = -1, r_idx = -1, a_idx = -1, d_idx = -1;
+        int dfd = sip_dial_rtp_fd(sip);
         int sfd = sip_tls_fd(sip);
         int rfd = sip_rtp_fd(sip);
         int afd = ai ? ai_fd(ai) : -1;
         if (sfd >= 0) { s_idx = nfds; pfds[nfds++] = (struct pollfd){ .fd = sfd, .events = POLLIN, .revents = 0 }; }
         if (rfd >= 0) { r_idx = nfds; pfds[nfds++] = (struct pollfd){ .fd = rfd, .events = POLLIN, .revents = 0 }; }
         if (afd >= 0) { a_idx = nfds; pfds[nfds++] = (struct pollfd){ .fd = afd, .events = POLLIN, .revents = 0 }; }
+        if (dfd >= 0) { d_idx = nfds; pfds[nfds++] = (struct pollfd){ .fd = dfd, .events = POLLIN, .revents = 0 }; }
 
         int wait_ms = (sip_has_pending(sip) || (ai && ai_has_pending(ai)))
                           ? 0
@@ -769,12 +855,18 @@ static void handle_active_call(const screener_config_t *cfg, sip_ctx_t *sip,
         if (r_idx >= 0 && (pfds[r_idx].revents & POLLIN)) {
             int16_t rx_buf[640];
             int n_samp;
-            while (!ctx->ai_error && (n_samp = sip_recv_rtp_pcm(sip, rx_buf, 640)) > 0) {
+            while ((!ctx->ai_error || ctx->handoff.state != HANDOFF_IDLE) &&
+                   (n_samp = sip_recv_rtp_pcm(sip, rx_buf, 640)) > 0) {
+                if (ctx->handoff.state == HANDOFF_BRIDGED) {
+                    bridge_queue(&ctx->owner_ring, rx_buf, n_samp);
+                    continue; /* the owner's conversation is neither recorded nor sent to the AI */
+                }
                 if (rec_on) ringbuf_write(&ctx->rx_rec_ring, rx_buf, (size_t)n_samp * sizeof(int16_t));
                 if (greeting_draining && ringbuf_avail(&ctx->tx_ring) == 0) {
                     greeting_draining = false;
                 }
-                if (!greeting_draining && !draining_end) {
+                /* a waiting caller is not sent to the AI, which was told to stay silent */
+                if (!greeting_draining && !draining_end && ctx->handoff.state == HANDOFF_IDLE) {
                     if (mode == MODE_ECHO) {
                         ringbuf_write(&ctx->tx_ring, rx_buf, (size_t)n_samp * sizeof(int16_t));
                     } else if (ai) {
@@ -813,10 +905,71 @@ static void handle_active_call(const screener_config_t *cfg, sip_ctx_t *sip,
                 ctx->ai_error = true;
             }
         }
+        if (ai && ctx->ai_error && ctx->handoff.state != HANDOFF_IDLE) {
+            /* a dead session would keep waking the loop; the owner's phone is still ringing */
+            note_ai_stats(ctx, ai);
+            ai_close(ai);
+            ai = NULL;
+        }
         if (ctx->probation && ctx->ai_spoke) {
             ctx->probation = false;
             primary_confirmed(cfg, bot);
         }
+
+        if (d_idx >= 0 && (pfds[d_idx].revents & POLLIN)) {
+            int16_t rx_buf[640];
+            int n_samp;
+            while ((n_samp = sip_dial_recv_pcm(sip, rx_buf, 640)) > 0) {
+                /* before the answer this is the network's ringing, which the caller does not need */
+                if (ctx->handoff.state == HANDOFF_BRIDGED) bridge_queue(&ctx->tx_ring, rx_buf, n_samp);
+            }
+        }
+
+        switch (handoff_step(&ctx->handoff, sip_dial_state(sip), now_ms(), cfg->handoff_max_seconds)) {
+        case HANDOFF_ACT_DIAL: {
+            bool dialled = sip_dial(sip, cfg->handoff_number);
+            handoff_dialled(&ctx->handoff, dialled, now_ms(), cfg->handoff_ring_seconds);
+            ctx->awaiting_reply = false;
+            ai_batch_len = 0;
+            if (dialled) {
+                LOGI(LT_CALL, "Ringing the owner");
+                ring_started_ms = now_ms();
+                last_tx_audio_ms = ring_started_ms;
+                if (ctx->hold_note_due && ai && !ctx->ai_error) ai_send_note(ai, HOLD_NOTE);
+            } else {
+                LOGW(LT_CALL, "Could not ring the owner");
+                give_caller_back(ctx, sip, ai, &deadline_ms);
+            }
+            ctx->hold_note_due = false;
+            break;
+        }
+        case HANDOFF_ACT_BRIDGE:
+            LOGI(LT_CALL, "Owner connected; leaving the call to them");
+            note_ai_stats(ctx, ai);
+            if (ai) { ai_close(ai); ai = NULL; }
+            ai_batch_len = 0;
+            ringbuf_clear(&ctx->tx_ring);
+            ringbuf_clear(&ctx->owner_ring);
+            ctx->bridged = true;
+            ctx->ai_done = false;
+            greeting_draining = false;
+            str_lcpy(ctx->end_reason, "bridged", sizeof(ctx->end_reason));
+            if (bot) tg_notify_connected(bot, call_id, caller, ctx->transcript.data);
+            ctx->transcript_dirty = false;
+            break;
+        case HANDOFF_ACT_GIVE_UP:
+            give_caller_back(ctx, sip, ai, &deadline_ms);
+            break;
+        case HANDOFF_ACT_END:
+            if (sip_dial_state(sip) == SIP_DIAL_ANSWERED) { /* still talking: the cap ran out */
+                str_lcpy(ctx->end_reason, "handoff_cap", sizeof(ctx->end_reason));
+            }
+            sip_hangup(sip);
+            break;
+        case HANDOFF_ACT_NONE:
+            break;
+        }
+        if (!sip_in_call(sip)) break;
 
         /* Send 20 ms outbound RTP tick */
         now = now_ms();
@@ -827,8 +980,17 @@ static void handle_active_call(const screener_config_t *cfg, sip_ctx_t *sip,
                 memset((uint8_t *)tx_pcm + got, 0, sizeof(tx_pcm) - got);
                 if (greeting_draining && got == 0) greeting_draining = false;
             }
+            if (ctx->handoff.state == HANDOFF_RINGING) {
+                /* ring for the caller once the AI has finished asking them to hold */
+                if (got > 0) last_tx_audio_ms = now;
+                else if (now - last_tx_audio_ms >= 1000) handoff_ringback(now - ring_started_ms, tx_pcm);
+            }
             sip_send_rtp_pcm(sip, tx_pcm);
-            if (rec_on) {
+            if (ctx->handoff.state == HANDOFF_BRIDGED) {
+                int16_t out[160] = {0};
+                ringbuf_read(&ctx->owner_ring, out, sizeof(out));
+                sip_dial_send_pcm(sip, out);
+            } else if (rec_on) {
                 int16_t rx_tick[160] = {0};
                 size_t rgot = ringbuf_read(&ctx->rx_rec_ring, rx_tick, sizeof(rx_tick));
                 ulaw_rec_append_mix(&rec, rgot > 0 ? rx_tick : NULL, tx_pcm, 160);
@@ -851,9 +1013,7 @@ finish:
         ctx->st.rtp_rx = rs.rx;
         ctx->st.rtp_tx = rs.tx;
         ctx->st.rtp_lost = rs.lost;
-        const ai_stats_t *as = ai_get_stats(ai);
-        ctx->st.aimsg_n = as->msgs;
-        ctx->st.aimsg_max_ms = as->max_msg_ms;
+        note_ai_stats(ctx, ai);
         if (bot) {
             tg_stats_t ts;
             tg_take_stats(bot, &ts);
@@ -869,6 +1029,12 @@ finish:
     uint64_t dur_ms = now_ms() - call_start_ms;
     const char *cat = ctx->cls.category[0] ? ctx->cls.category : "unclassified";
     const char *sum = ctx->cls.summary[0] ? ctx->cls.summary : "No summary captured.";
+    char bridged_sum[600];
+    if (ctx->bridged) {
+        snprintf(bridged_sum, sizeof(bridged_sum), "Connected to your phone. %s",
+                 ctx->cls.summary[0] ? ctx->cls.summary : "");
+        sum = bridged_sum;
+    }
 
     {
         /* one line that says how the call went; WARN + recorder dump when something looked off */
@@ -895,7 +1061,7 @@ finish:
             failover_should_trip_after_call(ctx->probation, ctx->ai_error, ctx->ai_spoke, ctx->ai_error_text)) {
             trip_primary(cfg, bot, ctx->ai_error_text[0] ? ctx->ai_error_text : "failed before it said a word");
         }
-        bool abnormal = ctx->ai_error || strcmp(ctx->end_reason, "ai_connect_failed") == 0;
+        bool abnormal = (ctx->ai_error && !ctx->bridged) || strcmp(ctx->end_reason, "ai_connect_failed") == 0;
         bool flagged = stats_is_flagged(st, abnormal);
         health_note_call(ctx->end_reason, flagged);
         if (flagged) {
@@ -1002,6 +1168,9 @@ int main(int argc, char **argv) {
     log_add_secret(cfg.sip_password);
     log_add_secret(cfg.drive_webhook_url);
     log_add_secret(cfg.drive_key);
+    log_add_secret(cfg.handoff_number);
+    size_t hn = strlen(cfg.handoff_number);
+    if (hn > 10) log_add_secret(cfg.handoff_number + hn - 10); /* SIP headers may name it without +91 */
 
     char err[256] = {0};
     if (!config_validate(&cfg, mode, err, sizeof(err))) {
@@ -1051,6 +1220,7 @@ int main(int argc, char **argv) {
     failover_init(&g_failover);
     tg_bot_t *bot = (mode == MODE_RUN) ? tg_start(cfg.telegram_token, cfg.telegram_chat_id) : NULL;
     if (mode == MODE_RUN) health_start(&cfg, bot);
+    tg_set_take_enabled(bot, cfg.handoff_number[0] != '\0');
     LOGI(LT_CALL, "Started in %s mode. Waiting for SIP registration...", cmd);
 
     active_call_ctx_t *pre_ctx = NULL;

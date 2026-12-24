@@ -23,9 +23,14 @@ struct ai_client {
     size_t gem_rem_len;
 
     ai_stats_t stats;
+
+    bool responding;  /* OpenAI: a response is being generated */
+    bool reply_due;   /* a note arrived during it; ask for the reply when it finishes */
 };
 
-static void append_tools_json(strbuf_t *sb, bool openai_format) {
+#define CONNECT_DESCRIPTION "Ring the owner's mobile and put this caller through. Only for a genuine caller."
+
+static void append_tools_json(strbuf_t *sb, bool openai_format, bool connect) {
     static const char *props =
         "\"category\":{\"type\":\"string\",\"enum\":[\"spam\",\"job\",\"other\"]},"
         "\"caller_name\":{\"type\":\"string\",\"description\":\"Caller's name as they said it.\"},"
@@ -49,8 +54,16 @@ static void append_tools_json(strbuf_t *sb, bool openai_format) {
                        "\"type\":\"function\",\"name\":\"end_call\","
                        "\"description\":\"End the call after speaking a polite closing.\","
                        "\"parameters\":{\"type\":\"object\",\"properties\":{\"category\":{\"type\":\"string\",\"enum\":[\"spam\",\"job\",\"other\",\"other_language\"]}},\"required\":[\"category\"]}"
-                       "}]",
+                       "}",
                        props, req);
+        if (connect) {
+            strbuf_appendf(sb,
+                           ",{\"type\":\"function\",\"name\":\"connect_owner\",\"description\":\"%s\","
+                           "\"parameters\":{\"type\":\"object\",\"properties\":{\"reason\":{\"type\":\"string\"}},"
+                           "\"required\":[\"reason\"]}}",
+                           CONNECT_DESCRIPTION);
+        }
+        strbuf_append_lit(sb, "]");
     } else {
         strbuf_appendf(sb,
                        "[{\"functionDeclarations\":[{"
@@ -61,8 +74,16 @@ static void append_tools_json(strbuf_t *sb, bool openai_format) {
                        "\"name\":\"end_call\","
                        "\"description\":\"End the call after speaking a polite closing.\","
                        "\"parameters\":{\"type\":\"OBJECT\",\"properties\":{\"category\":{\"type\":\"STRING\",\"enum\":[\"spam\",\"job\",\"other\",\"other_language\"]}},\"required\":[\"category\"]}"
-                       "}]}]",
+                       "}",
                        props, req);
+        if (connect) {
+            strbuf_appendf(sb,
+                           ",{\"name\":\"connect_owner\",\"description\":\"%s\","
+                           "\"parameters\":{\"type\":\"OBJECT\",\"properties\":{\"reason\":{\"type\":\"STRING\"}},"
+                           "\"required\":[\"reason\"]}}",
+                           CONNECT_DESCRIPTION);
+        }
+        strbuf_append_lit(sb, "]}]");
     }
 }
 
@@ -87,7 +108,7 @@ bool ai_build_setup_json_for(const screener_config_t *cfg, const char *provider,
                           "\"output\":{\"format\":{\"type\":\"audio/pcmu\"},\"voice\":");
         jbuf_append_str(sb, cfg->openai_voice[0] ? cfg->openai_voice : "cedar");
         strbuf_append_lit(sb, "}},\"tools\":");
-        append_tools_json(sb, true);
+        append_tools_json(sb, true, cfg->handoff_number[0] != '\0');
         return strbuf_append_lit(sb, ",\"tool_choice\":\"auto\"}}");
     }
 
@@ -104,7 +125,7 @@ bool ai_build_setup_json_for(const screener_config_t *cfg, const char *provider,
     strbuf_append_lit(sb, "},\"systemInstruction\":{\"parts\":[{\"text\":");
     jbuf_append_str(sb, cfg->prompt ? cfg->prompt : "");
     strbuf_append_lit(sb, "}]},\"inputAudioTranscription\":{},\"outputAudioTranscription\":{},\"tools\":");
-    append_tools_json(sb, false);
+    append_tools_json(sb, false, cfg->handoff_number[0] != '\0');
     return strbuf_append_lit(sb, "}}");
 }
 
@@ -337,6 +358,64 @@ static uint8_t *ensure_scratch(ai_client_t *ai, size_t need) {
     return ai->scratch;
 }
 
+void ai_tool_response_json(bool openai, const char *id, const char *name, bool ok, strbuf_t *out) {
+    const char *note = NULL;
+    if (name && strcmp(name, "connect_owner") == 0) {
+        note = ok ? "Ringing now. Ask the caller in one short sentence to hold, then stay silent until told what happened."
+                  : "They cannot be reached now. Take a message and end the call.";
+    }
+    strbuf_t result;
+    strbuf_init(&result, 192);
+    strbuf_appendf(&result, "{\"ok\":%s", ok ? "true" : "false");
+    if (note) {
+        strbuf_append_lit(&result, ",\"note\":");
+        jbuf_append_str(&result, note);
+    }
+    strbuf_append_lit(&result, "}");
+
+    if (openai) {
+        strbuf_append_lit(out, "{\"type\":\"conversation.item.create\",\"item\":{\"type\":\"function_call_output\",\"call_id\":");
+        jbuf_append_str(out, id ? id : "");
+        strbuf_append_lit(out, ",\"output\":");
+        jbuf_append_str(out, result.data);
+        strbuf_append_lit(out, "}}");
+    } else {
+        strbuf_append_lit(out, "{\"toolResponse\":{\"functionResponses\":[{\"id\":");
+        jbuf_append_str(out, id ? id : "");
+        strbuf_append_lit(out, ",\"name\":");
+        jbuf_append_str(out, name ? name : "");
+        strbuf_appendf(out, ",\"response\":%s}]}}", result.data);
+    }
+    strbuf_free(&result);
+}
+
+void ai_note_json(bool openai, const char *text, strbuf_t *out) {
+    if (openai) {
+        strbuf_append_lit(out, "{\"type\":\"conversation.item.create\",\"item\":{\"type\":\"message\",\"role\":\"system\","
+                               "\"content\":[{\"type\":\"input_text\",\"text\":");
+        jbuf_append_str(out, text);
+        strbuf_append_lit(out, "}]}}");
+    } else {
+        strbuf_append_lit(out, "{\"realtimeInput\":{\"text\":");
+        jbuf_append_str(out, text);
+        strbuf_append_lit(out, "}}");
+    }
+}
+
+bool ai_send_note(ai_client_t *ai, const char *text) {
+    if (!ai || !ai->ws || !text) return false;
+    strbuf_t sb;
+    strbuf_init(&sb, 512);
+    ai_note_json(ai->is_openai, text, &sb);
+    bool ok = sb.data && ws_send_text(ai->ws, sb.data, sb.len);
+    if (ok && ai->is_openai) {
+        if (ai->responding) ai->reply_due = true;
+        else ok = ws_send_text(ai->ws, "{\"type\":\"response.create\"}", 26);
+    }
+    strbuf_free(&sb);
+    return ok;
+}
+
 static void handle_tool_call(ai_client_t *ai, const char *id, const char *name, const jval_t *args) {
     bool ok = false;
     if (name && strcmp(name, "classify_call") == 0) {
@@ -351,25 +430,17 @@ static void handle_tool_call(ai_client_t *ai, const char *id, const char *name, 
             ok = true;
             if (ai->cbs.on_end_call) ai->cbs.on_end_call(ai->ud, cat);
         }
+    } else if (name && strcmp(name, "connect_owner") == 0) {
+        const char *reason = json_get_str(args, "reason");
+        ok = ai->cbs.on_connect_owner && ai->cbs.on_connect_owner(ai->ud, reason ? reason : "");
     }
 
     strbuf_t sb;
     strbuf_init(&sb, 256);
-    if (ai->is_openai) {
-        strbuf_append_lit(&sb, "{\"type\":\"conversation.item.create\",\"item\":{\"type\":\"function_call_output\",\"call_id\":");
-        jbuf_append_str(&sb, id ? id : "");
-        strbuf_appendf(&sb, ",\"output\":\"{\\\"ok\\\":%s}\"}}", ok ? "true" : "false");
-        ws_send_text(ai->ws, sb.data, sb.len);
-        if (!name || strcmp(name, "end_call") != 0) {
-            ws_send_text(ai->ws, "{\"type\":\"response.create\"}", 26);
-        }
-    } else {
-        strbuf_append_lit(&sb, "{\"toolResponse\":{\"functionResponses\":[{\"id\":");
-        jbuf_append_str(&sb, id ? id : "");
-        strbuf_append_lit(&sb, ",\"name\":");
-        jbuf_append_str(&sb, name ? name : "");
-        strbuf_appendf(&sb, ",\"response\":{\"ok\":%s}}]}}", ok ? "true" : "false");
-        ws_send_text(ai->ws, sb.data, sb.len);
+    ai_tool_response_json(ai->is_openai, id, name, ok, &sb);
+    ws_send_text(ai->ws, sb.data, sb.len);
+    if (ai->is_openai && (!name || strcmp(name, "end_call") != 0)) {
+        ws_send_text(ai->ws, "{\"type\":\"response.create\"}", 26);
     }
     strbuf_free(&sb);
 }
@@ -420,7 +491,14 @@ static void handle_openai_msg(ai_client_t *ai, const jval_t *doc) {
         jval_t *args = arg_s ? json_parse(arg_s, strlen(arg_s)) : NULL;
         handle_tool_call(ai, cid, name, args);
         json_free(args);
+    } else if (strcmp(kind, "response.created") == 0) {
+        ai->responding = true;
     } else if (strcmp(kind, "response.done") == 0) {
+        ai->responding = false;
+        if (ai->reply_due && ai->ws) {
+            ai->reply_due = false;
+            ws_send_text(ai->ws, "{\"type\":\"response.create\"}", 26);
+        }
         const jval_t *resp = json_get(doc, "response");
         const char *st = json_get_str(resp, "status");
         if (st && strcmp(st, "failed") == 0) {
@@ -433,6 +511,9 @@ static void handle_openai_msg(ai_client_t *ai, const jval_t *doc) {
     } else if (strcmp(kind, "error") == 0) {
         const jval_t *err = json_get(doc, "error");
         const char *emsg = json_get_str(err, "message");
+        const char *code = json_get_str(err, "code");
+        /* Two tool calls in one turn each ask for a reply; the second ask is refused and harmless. */
+        if (code && strcmp(code, "conversation_already_has_active_response") == 0) return;
         if (ai->cbs.on_error) ai->cbs.on_error(ai->ud, emsg ? emsg : "OpenAI realtime error");
     }
 }

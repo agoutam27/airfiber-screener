@@ -129,7 +129,40 @@ static void test_offset_monotonic_and_garbage(void) {
     assert(offset == 55);
 }
 
+/* Take call: only the owner, only the live card, only when the feature is on. */
+static void test_take_call_button(void) {
+    tg_bot_t bot;
+    bot_init(&bot);
+    long long offset = 0;
+    char *body = make_update(500, OWNER, OWNER, "take:call-1", 20, false);
+    assert(process_updates(&bot, body, &offset));
+    assert(!tg_take_pickup(&bot, "call-1")); /* feature off */
+
+    tg_set_take_enabled(&bot, true);
+    assert(process_updates(&bot, body, &offset));
+    assert(!tg_take_hangup(&bot, "call-1"));
+    assert(!tg_take_pickup(&bot, "call-2"));
+    assert(tg_take_pickup(&bot, "call-1"));
+    assert(!tg_take_pickup(&bot, "call-1")); /* one tap, one action */
+    free(body);
+
+    body = make_update(501, OWNER + 1, OWNER, "take:call-1", 20, false);
+    assert(process_updates(&bot, body, &offset));
+    assert(!tg_take_pickup(&bot, "call-1"));
+    free(body);
+
+    strbuf_t kb;
+    strbuf_init(&kb, 256);
+    append_keyboard(&kb, "call-1", true);
+    assert(strstr(kb.data, "take:call-1") && strstr(kb.data, "hangup:call-1"));
+    kb.len = 0;
+    append_keyboard(&kb, "call-1", false);
+    assert(!strstr(kb.data, "take:") && strstr(kb.data, "hangup:call-1"));
+    strbuf_free(&kb);
+}
+
 int main(void) {
+    test_take_call_button();
     test_scan_update_id();
     test_valid_update_advances_and_hangs_up();
     test_foreign_update_ignored();

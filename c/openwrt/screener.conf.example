@@ -47,6 +47,16 @@ GREETING_DELAY=0.8
 PROMPT_FILE=/etc/airfiber-screener/screening.md
 MAX_CALL_SECONDS=180
 
+# --- Optional: put real callers through to your mobile (see README) ---
+# Your mobile with + and the country code. Empty = off. Calls to it are made on your Jio line.
+HANDOFF_NUMBER=
+# Comma-separated names only family and friends use for you; such a caller is put through at once.
+OWNER_NICKNAMES=
+# How long your phone rings (1-18). Keep it short of the point where your mobile network forwards to voicemail.
+#HANDOFF_RING_SECONDS=15
+# Longest connected call (30-1800). MAX_CALL_SECONDS applies only while the AI has the call.
+#HANDOFF_MAX_SECONDS=1800
+
 # --- Optional Google Drive Post-Call Upload (via Apps Script webhook) ---
 # Keeps call audio in RAM (~1.4 MB max for 180s) only if DRIVE_UPLOAD_AUDIO=true.
 DRIVE_WEBHOOK_URL=

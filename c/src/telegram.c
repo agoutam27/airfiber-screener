@@ -28,6 +28,7 @@ typedef struct tg_job {
     char category[32];
     char *text;
     call_classification_t *cls;
+    bool connected;     /* TG_JOB_UPDATE: the owner is on the call, so no Take call button */
     uint32_t alert_seq; /* TG_JOB_ALERT: id the caller can ask about */
     struct tg_job *next;
 } tg_job_t;
@@ -45,6 +46,8 @@ struct tg_bot {
     char active_call_id[64];
     long long active_msg_id;
     char hangup_call_id[64];
+    bool take_enabled;          /* offer Take call on the live card */
+    char pickup_call_id[64];    /* the owner tapped Take call */
 
     tg_job_t *q_head;
     tg_job_t *q_tail;
@@ -116,6 +119,13 @@ static void append_detail_line(strbuf_t *sb, const char *label, const char *val)
     if (val && *val) strbuf_appendf(sb, "\n%s: %s", label, val);
 }
 
+/* The buttons under a live call card. */
+static void append_keyboard(strbuf_t *sb, const char *call_id, bool take) {
+    strbuf_append_lit(sb, ",\"reply_markup\":{\"inline_keyboard\":[[");
+    if (take) strbuf_appendf(sb, "{\"text\":\"Take call\",\"callback_data\":\"take:%s\"},", call_id);
+    strbuf_appendf(sb, "{\"text\":\"Hang Up\",\"callback_data\":\"hangup:%s\"}]]}}", call_id);
+}
+
 static void process_job(tg_bot_t *bot, const tg_job_t *job) {
     char resp[1024] = {0};
     strbuf_t sb;
@@ -124,9 +134,7 @@ static void process_job(tg_bot_t *bot, const tg_job_t *job) {
     if (job->type == TG_JOB_START) {
         strbuf_appendf(&sb, "{\"chat_id\":%lld,\"text\":", bot->chat_id);
         append_card_text(&sb, job->caller, "");
-        strbuf_appendf(&sb,
-                       ",\"reply_markup\":{\"inline_keyboard\":[[{\"text\":\"Hang Up\",\"callback_data\":\"hangup:%s\"}]]}}",
-                       job->call_id);
+        append_keyboard(&sb, job->call_id, bot->take_enabled);
         if (tg_api(bot, "sendMessage", sb.data, resp, sizeof(resp), 20000, -1)) {
             jval_t *doc = json_parse(resp, strlen(resp));
             if (doc) {
@@ -144,13 +152,12 @@ static void process_job(tg_bot_t *bot, const tg_job_t *job) {
     } else if (job->type == TG_JOB_UPDATE) {
         pthread_mutex_lock(&bot->mu);
         long long mid = (strcmp(bot->active_call_id, job->call_id) == 0) ? bot->active_msg_id : 0;
+        bool take = bot->take_enabled && !job->connected;
         pthread_mutex_unlock(&bot->mu);
         if (mid > 0) {
             strbuf_appendf(&sb, "{\"chat_id\":%lld,\"message_id\":%lld,\"text\":", bot->chat_id, mid);
             append_card_text(&sb, job->caller, job->text);
-            strbuf_appendf(&sb,
-                           ",\"reply_markup\":{\"inline_keyboard\":[[{\"text\":\"Hang Up\",\"callback_data\":\"hangup:%s\"}]]}}",
-                           job->call_id);
+            append_keyboard(&sb, job->call_id, take);
             tg_api(bot, "editMessageText", sb.data, resp, sizeof(resp), 20000, -1);
         }
     } else if (job->type == TG_JOB_ALERT) {
@@ -313,13 +320,15 @@ static bool process_updates(tg_bot_t *bot, const char *resp, long long *offset) 
             const char *qid = json_get_str(cq, "id");
 
             if (from_id != bot->chat_id || msg_chat_id != bot->chat_id || !data) continue;
-            if (strncmp(data, "hangup:", 7) != 0) continue;
+            bool take = strncmp(data, "take:", 5) == 0;
+            if (!take && strncmp(data, "hangup:", 7) != 0) continue;
 
-            const char *cid = data + 7;
+            const char *cid = data + (take ? 5 : 7);
             bool matched = false;
             pthread_mutex_lock(&bot->mu);
-            if (strcmp(bot->active_call_id, cid) == 0 && bot->active_msg_id == mid) {
-                str_lcpy(bot->hangup_call_id, cid, sizeof(bot->hangup_call_id));
+            if ((!take || bot->take_enabled) && strcmp(bot->active_call_id, cid) == 0 && bot->active_msg_id == mid) {
+                if (take) str_lcpy(bot->pickup_call_id, cid, sizeof(bot->pickup_call_id));
+                else str_lcpy(bot->hangup_call_id, cid, sizeof(bot->hangup_call_id));
                 matched = true;
             }
             pthread_mutex_unlock(&bot->mu);
@@ -329,7 +338,8 @@ static bool process_updates(tg_bot_t *bot, const char *resp, long long *offset) 
                 strbuf_init(&ans, 128);
                 strbuf_append_lit(&ans, "{\"callback_query_id\":");
                 jbuf_append_str(&ans, qid);
-                strbuf_appendf(&ans, ",\"text\":\"%s\"}", matched ? "Call ended" : "Call already ended");
+                strbuf_appendf(&ans, ",\"text\":\"%s\"}",
+                               !matched ? "Call already ended" : take ? "Ringing your phone" : "Call ended");
                 char dummy[256];
                 tg_api(bot, "answerCallbackQuery", ans.data, dummy, sizeof(dummy), 10000, -1);
                 strbuf_free(&ans);
@@ -421,6 +431,7 @@ static void enqueue_job(tg_bot_t *bot, tg_job_t *job) {
             if (cur->type == TG_JOB_UPDATE && strcmp(cur->call_id, job->call_id) == 0) {
                 free(cur->text);
                 cur->text = job->text;
+                cur->connected = cur->connected || job->connected;
                 pthread_mutex_unlock(&bot->mu);
                 free(job->cls);
                 free(job);
@@ -461,6 +472,23 @@ void tg_notify_update(tg_bot_t *bot, const char *call_id, const char *caller, co
     str_lcpy(j->call_id, call_id, sizeof(j->call_id));
     str_lcpy(j->caller, caller, sizeof(j->caller));
     j->text = transcript ? strdup(transcript) : NULL;
+    enqueue_job(bot, j);
+}
+
+void tg_notify_connected(tg_bot_t *bot, const char *call_id, const char *caller, const char *transcript) {
+    if (!bot) return;
+    tg_job_t *j = calloc(1, sizeof(tg_job_t));
+    if (!j) return;
+    j->type = TG_JOB_UPDATE;
+    j->connected = true;
+    str_lcpy(j->call_id, call_id, sizeof(j->call_id));
+    str_lcpy(j->caller, caller, sizeof(j->caller));
+    strbuf_t text;
+    strbuf_init(&text, 512);
+    if (transcript && *transcript) strbuf_appendf(&text, "%s\n\n", transcript);
+    strbuf_append_lit(&text, "Connected to your phone.");
+    j->text = text.data ? strdup(text.data) : NULL;
+    strbuf_free(&text);
     enqueue_job(bot, j);
 }
 
@@ -505,6 +533,25 @@ int tg_alert_status(tg_bot_t *bot, uint32_t seq) {
     int res = bot->alert_res[seq % TG_ALERT_SLOTS].seq == seq ? bot->alert_res[seq % TG_ALERT_SLOTS].res : -1;
     pthread_mutex_unlock(&bot->mu);
     return res;
+}
+
+void tg_set_take_enabled(tg_bot_t *bot, bool enabled) {
+    if (!bot) return;
+    pthread_mutex_lock(&bot->mu);
+    bot->take_enabled = enabled;
+    pthread_mutex_unlock(&bot->mu);
+}
+
+bool tg_take_pickup(tg_bot_t *bot, const char *call_id) {
+    if (!bot || !call_id) return false;
+    bool hit = false;
+    pthread_mutex_lock(&bot->mu);
+    if (strcmp(bot->pickup_call_id, call_id) == 0) {
+        bot->pickup_call_id[0] = '\0';
+        hit = true;
+    }
+    pthread_mutex_unlock(&bot->mu);
+    return hit;
 }
 
 bool tg_take_hangup(tg_bot_t *bot, const char *call_id) {

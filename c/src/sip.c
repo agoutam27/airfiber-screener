@@ -21,8 +21,58 @@ typedef enum {
     CALL_ACTIVE,
 } call_state_t;
 
+typedef enum {
+    DIAL_IDLE = 0,
+    DIAL_CALLING,
+    DIAL_ANSWERED,
+    DIAL_CANCELLING, /* we gave up; waiting for the final answer to our INVITE */
+    DIAL_FAILED,
+    DIAL_ENDED,
+} dial_phase_t;
+
+/* How long a cancelled INVITE may stay unanswered before we forget it. */
+#define DIAL_CANCEL_WAIT_MS 5000ULL
+
+/* The outbound leg to the owner. */
+typedef enum { DIAL_UNSENT_NONE = 0, DIAL_UNSENT_CANCEL, DIAL_UNSENT_BYE } dial_unsent_t;
+
+typedef struct {
+    dial_phase_t phase;
+    dial_unsent_t unsent; /* a hang-up that could not be sent: the connection was down */
+    bool provisional;     /* a 1xx arrived, so CANCEL is allowed */
+    bool cancel_wanted;   /* asked to cancel before any 1xx */
+    bool auth_tried;
+    uint64_t cancelled_ms;
+    char call_id[40];
+    char from[256];
+    char to[256];         /* as sent, without a tag */
+    char peer_to[320];    /* with the peer's tag, once it sent one */
+    char uri[192];        /* request URI of the INVITE */
+    char target[256];     /* the peer's Contact */
+    char route[768];      /* route set from Record-Route, reversed */
+    char branch[32];      /* of the INVITE: CANCEL and non-2xx ACK reuse it */
+    char auth[768];       /* credentials header for this INVITE, "" until challenged */
+    int invite_cseq;
+    int cseq;
+    long rseq;            /* last reliable provisional we acknowledged */
+    char local_sdp[512];
+    int rtp_fd;
+    int rtp_port;
+    struct sockaddr_in peer_rtp;
+    bool peer_rtp_valid;
+    int pt;               /* 8 = PCMA, 0 = PCMU */
+    uint16_t rtp_seq;
+    uint32_t rtp_ts;
+    uint32_t rtp_ssrc;
+    int session_expires_sec;
+    uint64_t session_refresh_ms;
+} dial_leg_t;
+
 struct sip_ctx {
     const screener_config_t *cfg;
+    dial_leg_t dial;
+    sip_tx_hook_t tx_hook;
+    void *tx_hook_ud;
     tls_conn_t *tls;
 
     char local_ip[64];
@@ -277,6 +327,9 @@ static void sip_trace(const char *dir, const char *msg, size_t len) {
 }
 
 static bool sip_send_msg(sip_ctx_t *ctx, const char *msg, size_t len) {
+    if (ctx->tx_hook) {
+        return ctx->tx_hook(ctx->tx_hook_ud, msg, len);
+    }
     if (!ctx->tls) return false;
     sip_trace("TX", msg, len);
     return tls_write_all(ctx->tls, msg, len, 2000);
@@ -349,10 +402,10 @@ static void send_register(sip_ctx_t *ctx, const char *auth_hdr) {
     ctx->next_register_ms = now_ms() + 240000ULL;
 }
 
-static bool open_rtp_socket(sip_ctx_t *ctx) {
-    if (ctx->rtp_fd >= 0) { close(ctx->rtp_fd); ctx->rtp_fd = -1; }
+/* A non-blocking UDP socket on any port; returns -1 on failure. */
+static int bind_udp(int *port) {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0) return false;
+    if (fd < 0) return -1;
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 
@@ -360,17 +413,20 @@ static bool open_rtp_socket(sip_ctx_t *ctx) {
     sin.sin_family = AF_INET;
     sin.sin_addr.s_addr = INADDR_ANY;
     sin.sin_port = 0;
-    if (bind(fd, (struct sockaddr *)&sin, sizeof(sin)) != 0) {
-        close(fd);
-        return false;
-    }
     socklen_t slen = sizeof(sin);
-    if (getsockname(fd, (struct sockaddr *)&sin, &slen) != 0) {
+    if (bind(fd, (struct sockaddr *)&sin, sizeof(sin)) != 0 ||
+        getsockname(fd, (struct sockaddr *)&sin, &slen) != 0) {
         close(fd);
-        return false;
+        return -1;
     }
-    ctx->rtp_fd = fd;
-    ctx->rtp_port = ntohs(sin.sin_port);
+    *port = ntohs(sin.sin_port);
+    return fd;
+}
+
+static bool open_rtp_socket(sip_ctx_t *ctx) {
+    if (ctx->rtp_fd >= 0) { close(ctx->rtp_fd); ctx->rtp_fd = -1; }
+    ctx->rtp_fd = bind_udp(&ctx->rtp_port);
+    if (ctx->rtp_fd < 0) return false;
     ctx->rtp_seq = 1;
     memset(&ctx->rtp_stats, 0, sizeof(ctx->rtp_stats));
     ctx->rtp_ts = 160;
@@ -379,7 +435,49 @@ static bool open_rtp_socket(sip_ctx_t *ctx) {
     return true;
 }
 
+/* The payload of an RTP v2 packet carrying payload type `pt`, or NULL. */
+static const uint8_t *rtp_payload(const uint8_t *pkt, ssize_t n, int pt, size_t *plen) {
+    if (n < 12 || (pkt[0] >> 6) != 2) return NULL;
+    size_t hdr_len = 12 + (size_t)(pkt[0] & 0x0F) * 4;
+    if ((size_t)n < hdr_len) return NULL;
+    if (pkt[0] & 0x10) {
+        if ((size_t)n < hdr_len + 4) return NULL;
+        uint16_t ext_words = (uint16_t)((pkt[hdr_len + 2] << 8) | pkt[hdr_len + 3]);
+        if ((size_t)ext_words > (((size_t)n - hdr_len - 4) / 4)) return NULL;
+        hdr_len += 4 + (size_t)ext_words * 4;
+    }
+    if ((size_t)n <= hdr_len) return NULL;
+    if ((pkt[1] & 0x7F) != pt) return NULL; /* ignore telephone-event / RTCP */
+
+    size_t len = (size_t)n - hdr_len;
+    if (pkt[0] & 0x20) {
+        uint8_t pad = pkt[n - 1];
+        if (pad == 0 || pad > len) return NULL;
+        len -= pad;
+    }
+    *plen = len;
+    return pkt + hdr_len;
+}
+
+static void rtp_header(uint8_t *pkt, int pt, uint16_t seq, uint32_t ts, uint32_t ssrc) {
+    pkt[0] = 0x80;
+    pkt[1] = (uint8_t)(pt & 0x7F);
+    pkt[2] = (uint8_t)(seq >> 8);
+    pkt[3] = (uint8_t)(seq & 0xFF);
+    pkt[4] = (uint8_t)(ts >> 24);
+    pkt[5] = (uint8_t)((ts >> 16) & 0xFF);
+    pkt[6] = (uint8_t)((ts >> 8) & 0xFF);
+    pkt[7] = (uint8_t)(ts & 0xFF);
+    pkt[8] = (uint8_t)(ssrc >> 24);
+    pkt[9] = (uint8_t)((ssrc >> 16) & 0xFF);
+    pkt[10] = (uint8_t)((ssrc >> 8) & 0xFF);
+    pkt[11] = (uint8_t)(ssrc & 0xFF);
+}
+
+static const char *contact_entry_end(const char *s);
+
 static void close_call_media(sip_ctx_t *ctx) {
+    sip_dial_hangup(ctx); /* never leave the owner's phone ringing for a call that is gone */
     if (ctx->rtp_fd >= 0) { close(ctx->rtp_fd); ctx->rtp_fd = -1; }
     if (ctx->amr) { amr_codec_destroy(ctx->amr); ctx->amr = NULL; }
     ctx->rtp_port = 0;
@@ -737,6 +835,8 @@ static int parse_register_expires(sip_ctx_t *ctx, const char *hdrs, bool *gone) 
     return 300;
 }
 
+#include "sip_dial.inc"
+
 static sip_event_type_t handle_sip_message(sip_ctx_t *ctx, const char *hdrs, const char *body) {
     sip_trace("RX", hdrs, strlen(hdrs));
     const char *eol = strstr(hdrs, "\r\n");
@@ -751,6 +851,17 @@ static sip_event_type_t handle_sip_message(sip_ctx_t *ctx, const char *hdrs, con
         int code = atoi(first + 8);
         char cseq[64] = {0};
         extract_header(hdrs, "CSeq", cseq, sizeof(cseq));
+        char resp_call_id[160] = {0};
+        extract_header(hdrs, "Call-ID", resp_call_id, sizeof(resp_call_id));
+        if (ctx->dial.call_id[0] && strcmp(resp_call_id, ctx->dial.call_id) == 0) {
+            if (str_casestr(cseq, "INVITE")) dial_on_response(ctx, code, hdrs, body);
+            return SIP_EV_NONE;
+        }
+        /* the only INVITEs we ever send are the ones that ring the owner */
+        if (str_casestr(cseq, "INVITE")) {
+            if (code >= 200 && code < 300) dial_hangup_stray(ctx, hdrs);
+            return SIP_EV_NONE;
+        }
         if (str_casestr(cseq, "REGISTER")) {
             if (code == 200) {
                 bool gone = false;
@@ -841,6 +952,11 @@ static sip_event_type_t handle_sip_message(sip_ctx_t *ctx, const char *hdrs, con
     extract_header(hdrs, "To", to, sizeof(to));
     extract_header(hdrs, "Call-ID", call_id, sizeof(call_id));
     extract_header(hdrs, "CSeq", cseq, sizeof(cseq));
+
+    if (ctx->dial.call_id[0] && strcmp(call_id, ctx->dial.call_id) == 0) {
+        dial_on_request(ctx, first, body, vias, from, to, call_id, cseq);
+        return SIP_EV_NONE;
+    }
 
     if (strncmp(first, "INVITE ", 7) == 0) {
         if (ctx->call_state == CALL_RINGING && strcmp(call_id, ctx->call.sip_call_id) == 0) {
@@ -988,6 +1104,7 @@ sip_ctx_t *sip_create(const screener_config_t *cfg) {
     if (!ctx) return NULL;
     ctx->cfg = cfg;
     ctx->rtp_fd = -1;
+    ctx->dial.rtp_fd = -1;
     strbuf_init(&ctx->rx, 4096);
 
     sip_parse_uri_hostport(cfg->sip_registrar, ctx->reg_host, sizeof(ctx->reg_host), NULL, 5061);
@@ -1068,6 +1185,10 @@ int sip_next_timeout_ms(const sip_ctx_t *ctx) {
     if (ctx->call_state == CALL_ACTIVE && ctx->session_refresh_ms > 0 && ctx->session_refresh_ms < soonest) {
         soonest = ctx->session_refresh_ms;
     }
+    if (ctx->dial.phase == DIAL_ANSWERED && ctx->dial.session_refresh_ms > 0 &&
+        ctx->dial.session_refresh_ms < soonest) {
+        soonest = ctx->dial.session_refresh_ms;
+    }
     if (soonest <= now) return 0;
     uint64_t diff = soonest - now;
     return diff > 15000ULL ? 15000 : (int)diff;
@@ -1127,6 +1248,10 @@ sip_event_type_t sip_poll(sip_ctx_t *ctx) {
     if (ctx->call_state == CALL_ACTIVE && ctx->session_refresh_ms > 0 && now >= ctx->session_refresh_ms) {
         send_session_refresh_update(ctx);
     }
+    if (ctx->dial.phase == DIAL_ANSWERED && ctx->dial.session_refresh_ms > 0 && now >= ctx->dial.session_refresh_ms) {
+        dial_refresh(ctx);
+    }
+    sip_dial_resend(ctx); /* we have a connection again */
 
     char tmp[1024];
     for (int iter = 0; iter < 16; iter++) {
@@ -1233,6 +1358,24 @@ sip_event_type_t sip_poll(sip_ctx_t *ctx) {
     return best_ev;
 }
 
+void sip_set_tx_hook(sip_ctx_t *ctx, sip_tx_hook_t hook, void *userdata) {
+    ctx->tx_hook = hook;
+    ctx->tx_hook_ud = userdata;
+}
+
+sip_event_type_t sip_feed(sip_ctx_t *ctx, const char *msg) {
+    const char *end = strstr(msg, "\r\n\r\n");
+    if (!end) return SIP_EV_NONE;
+    size_t n = (size_t)(end - msg);
+    char *hdrs = malloc(n + 1);
+    if (!hdrs) return SIP_EV_NONE;
+    memcpy(hdrs, msg, n);
+    hdrs[n] = '\0';
+    sip_event_type_t ev = handle_sip_message(ctx, hdrs, end + 4);
+    free(hdrs);
+    return ev;
+}
+
 void sip_rtp_note_seq(sip_rtp_stats_t *st, uint16_t seq) {
     st->rx++;
     if (!st->seen) {
@@ -1263,29 +1406,9 @@ int sip_recv_rtp_pcm(sip_ctx_t *ctx, int16_t *pcm_out, size_t max_samples) {
     struct sockaddr_in src = {0};
     socklen_t slen = sizeof(src);
     ssize_t n = recvfrom(ctx->rtp_fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&src, &slen);
-    if (n < 12) return 0;
-    if ((pkt[0] >> 6) != 2) return 0; /* RTP v2 */
-
-    size_t hdr_len = 12 + (size_t)(pkt[0] & 0x0F) * 4;
-    if ((size_t)n < hdr_len) return 0;
-    if (pkt[0] & 0x10) {
-        if ((size_t)n < hdr_len + 4) return 0;
-        uint16_t ext_words = (uint16_t)((pkt[hdr_len + 2] << 8) | pkt[hdr_len + 3]);
-        if ((size_t)ext_words > (((size_t)n - hdr_len - 4) / 4)) return 0;
-        hdr_len += 4 + (size_t)ext_words * 4;
-    }
-    if ((size_t)n <= hdr_len) return 0;
-
-    uint8_t pt = pkt[1] & 0x7F;
-    if (pt != ctx->call.rtp_pt) return 0; /* ignore telephone-event / RTCP */
-
-    const uint8_t *payload = pkt + hdr_len;
-    size_t plen = (size_t)n - hdr_len;
-    if (pkt[0] & 0x20) {
-        uint8_t pad = pkt[n - 1];
-        if (pad == 0 || pad > plen) return 0;
-        plen -= pad;
-    }
+    size_t plen = 0;
+    const uint8_t *payload = rtp_payload(pkt, n, ctx->call.rtp_pt, &plen);
+    if (!payload) return 0;
 
     /* Validate source IP before symmetric RTP port update */
     if (!ctx->peer_rtp_valid || src.sin_addr.s_addr == ctx->peer_rtp.sin_addr.s_addr) {
@@ -1316,18 +1439,7 @@ int sip_recv_rtp_pcm(sip_ctx_t *ctx, int16_t *pcm_out, size_t max_samples) {
 bool sip_send_rtp_pcm(sip_ctx_t *ctx, const int16_t pcm160[160]) {
     if (!ctx || ctx->rtp_fd < 0 || !ctx->peer_rtp_valid || ctx->call_state != CALL_ACTIVE) return false;
     uint8_t pkt[256];
-    pkt[0] = 0x80;
-    pkt[1] = (uint8_t)(ctx->call.rtp_pt & 0x7F);
-    pkt[2] = (uint8_t)(ctx->rtp_seq >> 8);
-    pkt[3] = (uint8_t)(ctx->rtp_seq & 0xFF);
-    pkt[4] = (uint8_t)(ctx->rtp_ts >> 24);
-    pkt[5] = (uint8_t)((ctx->rtp_ts >> 16) & 0xFF);
-    pkt[6] = (uint8_t)((ctx->rtp_ts >> 8) & 0xFF);
-    pkt[7] = (uint8_t)(ctx->rtp_ts & 0xFF);
-    pkt[8] = (uint8_t)(ctx->rtp_ssrc >> 24);
-    pkt[9] = (uint8_t)((ctx->rtp_ssrc >> 16) & 0xFF);
-    pkt[10] = (uint8_t)((ctx->rtp_ssrc >> 8) & 0xFF);
-    pkt[11] = (uint8_t)(ctx->rtp_ssrc & 0xFF);
+    rtp_header(pkt, ctx->call.rtp_pt, ctx->rtp_seq, ctx->rtp_ts, ctx->rtp_ssrc);
 
     size_t plen = 0;
     if (ctx->call.codec == SIP_CODEC_PCMU) {

@@ -90,6 +90,34 @@ void sip_rtp_note_seq(sip_rtp_stats_t *st, uint16_t seq);
 /* Initiate local hangup (sends BYE if call active, or 486 if still ringing). */
 void sip_hangup(sip_ctx_t *ctx);
 
+/* ---- Second leg: ringing the owner while the incoming call stays up ----
+ * G.711 only, audio only, and no codec-narrowing UPDATE: the Jio box's SIP service went down
+ * right after one. The leg is hung up automatically when the incoming call ends. */
+typedef enum {
+    SIP_DIAL_IDLE = 0,
+    SIP_DIAL_CALLING,  /* dialled, not yet answered */
+    SIP_DIAL_ANSWERED,
+    SIP_DIAL_FAILED,   /* busy, declined, refused or no reply */
+    SIP_DIAL_ENDED,    /* answered, then the other side hung up */
+} sip_dial_state_t;
+
+/* Ring `number` ("+91...") while the incoming call is active. False when it cannot be started. */
+bool sip_dial(sip_ctx_t *ctx, const char *number);
+/* Cancel a ringing leg or hang up an answered one; safe to call in any state. */
+void sip_dial_hangup(sip_ctx_t *ctx);
+sip_dial_state_t sip_dial_state(const sip_ctx_t *ctx);
+/* Send a CANCEL/BYE that failed while the connection was down. sip_poll() does this itself. */
+void sip_dial_resend(sip_ctx_t *ctx);
+int sip_dial_rtp_fd(const sip_ctx_t *ctx);
+/* Same contract as the RTP calls above, for the second leg. */
+int sip_dial_recv_pcm(sip_ctx_t *ctx, int16_t *pcm_out, size_t max_samples);
+bool sip_dial_send_pcm(sip_ctx_t *ctx, const int16_t pcm160[160]);
+
+/* For unit tests: see what would be sent, and hand the client one received SIP message. */
+typedef bool (*sip_tx_hook_t)(void *userdata, const char *msg, size_t len); /* false = send failed */
+void sip_set_tx_hook(sip_ctx_t *ctx, sip_tx_hook_t hook, void *userdata);
+sip_event_type_t sip_feed(sip_ctx_t *ctx, const char *msg);
+
 /* Helpers exposed for unit testing */
 void sip_extract_caller_number(const char *uri, char *out, size_t cap);
 bool sip_parse_uri_hostport(const char *uri, char *host, size_t hcap, int *port, int def_port);

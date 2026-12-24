@@ -21,6 +21,11 @@ void tg_notify_update(tg_bot_t *bot, const char *call_id, const char *caller, co
 void tg_notify_finish(tg_bot_t *bot, const char *call_id, const char *caller,
                       const char *category, const char *summary, const call_classification_t *cls);
 
+/* Show a Take call button next to Hang Up on live call cards. Set once, before the first call. */
+void tg_set_take_enabled(tg_bot_t *bot, bool enabled);
+/* The card of a call that was just handed to the owner: says so and keeps only Hang Up. */
+void tg_notify_connected(tg_bot_t *bot, const char *call_id, const char *caller, const char *transcript);
+
 /*
  * Send a plain message (used for health alerts). Queued; never blocks. It is tried once.
  * Returns an id for tg_alert_status(), or 0 if it could not be queued.
@@ -35,5 +40,7 @@ void tg_take_stats(tg_bot_t *bot, tg_stats_t *out);
 
 /* Returns true if the owner tapped Hang Up for this call_id (and clears it). */
 bool tg_take_hangup(tg_bot_t *bot, const char *call_id);
+/* Same for Take call. */
+bool tg_take_pickup(tg_bot_t *bot, const char *call_id);
 
 #endif

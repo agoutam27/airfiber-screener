@@ -52,6 +52,7 @@ CORE_SRCS = \
 	src/ws.c \
 	src/audio.c \
 	src/sip.c \
+	src/handoff.c \
 	src/ai.c \
 	src/telegram.c \
 	src/drive.c

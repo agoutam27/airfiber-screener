@@ -139,6 +139,24 @@ FALLBACK_RETRY_MINUTES=180
 - Record a greeting in each provider's voice and set `GREETING_GEMINI` and `GREETING_OPENAI`. The call plays the greeting that matches the provider answering, so the greeting and the AI that follows always sound alike within a call.
 - Pick the two voices that sound closest to you (`GEMINI_VOICE`, `OPENAI_VOICE`). The prompt already asks for an Indian-accented voice for both. Try a few pairs with `echo`-style test calls and keep the best match.
 
+## Optional: put real callers through to your mobile
+
+With `HANDOFF_NUMBER=+91XXXXXXXXXX` set, the router can ring your mobile from the Jio line and join you to the caller:
+
+- **Automatically**, when the AI judges the caller genuine (a recruiter, a delivery, a personal or urgent matter) and has their name and reason. Never for spam, wrong numbers or unclear callers.
+- **At once**, when the caller uses one of your `OWNER_NICKNAMES`.
+- **When you tap Take call** on the Telegram card, at any point in the call.
+
+The caller is asked to hold and hears a ringing tone. Once you pick up, the AI leaves the call, and the call ends when either side hangs up. If you do not pick up within `HANDOFF_RING_SECONDS` (15), the AI says you cannot be reached and takes a message. The AI rings you at most once per call; the button can be used again.
+
+- Your conversation is not recorded or transcribed, and the AI cannot hear it.
+- The connected part uses G.711 to your mobile, and the router converts between the two legs.
+- The outgoing call is billed like any call from your Jio number.
+- Your number is never sent to the AI provider. Your nicknames are, as part of the prompt.
+- The rules are added to the prompt by the program, only when the number is set. Your `screening.md` does not change.
+
+Run `doctor` after editing the config: it shows `Call handoff: ring +******1234 ...`.
+
 ## Optional: upload call recordings & logs to Google Drive
 
 Since the Mi 3C only has 16 MB of flash, recordings are never saved to disk. If you want call audio and debug logs archived:
